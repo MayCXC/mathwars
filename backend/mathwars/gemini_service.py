@@ -127,23 +127,27 @@ def deterministic_offline_embedding(text: str, dim: int = 768) -> np.ndarray:
 class GeminiService:
     """Runtime wrapper over official `google-genai` Interactions, Decisions, and Embeddings APIs."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, enabled: bool = True) -> None:
         self.settings = settings
+        self._enabled = enabled
         self._client: Any = None
         self._v1beta_client: Any = None
 
     @property
     def configured(self) -> bool:
-        return bool(self.settings.gemini_api_key)
+        if not self._enabled:
+            return False
+        try:
+            self._get_client()
+            return True
+        except ValueError:
+            return False
 
     def _get_client(self) -> Any:
         if self._client is None:
             from google import genai
 
-            self._client = genai.Client(
-                api_key=self.settings.gemini_api_key,
-                http_options={"timeout": 20_000},
-            )
+            self._client = genai.Client(http_options={"timeout": 20_000})
         return self._client
 
     def _get_v1beta_client(self) -> Any:
@@ -151,7 +155,6 @@ class GeminiService:
             from google import genai
 
             self._v1beta_client = genai.Client(
-                api_key=self.settings.gemini_api_key,
                 http_options={"api_version": "v1beta", "timeout": 15_000},
             )
         return self._v1beta_client
@@ -267,12 +270,12 @@ class GeminiService:
                 )
             next_prev_id = getattr(interaction, "id", None)
             interaction = _with_backoff(
-                lambda: client.interactions.create(
+                lambda ri=result_inputs, pid=next_prev_id: client.interactions.create(
                     model=model,
                     system_instruction=system_context,
-                    input=result_inputs,
+                    input=ri,
                     tools=tools,
-                    previous_interaction_id=next_prev_id,
+                    previous_interaction_id=pid,
                 )
             )
 

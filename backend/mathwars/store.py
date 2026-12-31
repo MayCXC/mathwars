@@ -43,7 +43,6 @@ class MathWarsStore:
         *,
         backend: str = "sqlite",
         sqlite_path: Path | None = None,
-        firestore_project: str = "",
         collection_prefix: str = "mathwars_",
         embedding_dim: int = 768,
     ) -> None:
@@ -61,7 +60,7 @@ class MathWarsStore:
             from google.cloud import firestore
 
             self._firestore_mod = firestore
-            self._fs = firestore.Client(project=firestore_project or None)
+            self._fs = firestore.Client()
         else:
             db_path = str(sqlite_path or ":memory:")
             if db_path != ":memory:":

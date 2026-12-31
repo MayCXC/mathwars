@@ -182,21 +182,20 @@ def create_app(
     verifier: LeanKernelVerifier | None = None,
     gemini: GeminiService | None = None,
 ) -> FastAPI:
-    cfg = settings or Settings.from_env()
+    cfg = settings or Settings()
     mw_store = store or MathWarsStore(
-        backend=cfg.storage_backend,
+        backend=cfg.storage,
         sqlite_path=cfg.sqlite_path,
-        firestore_project=cfg.firestore_project,
-        collection_prefix=cfg.firestore_collection_prefix,
+        collection_prefix=cfg.firestore_prefix,
         embedding_dim=cfg.embedding_dim,
     )
     mw_verifier = verifier or LeanKernelVerifier(
-        lean_env_dir=cfg.lean_env_dir,
+        lean_env_dir=cfg.lean_env,
         timeout_s=cfg.lean_timeout_s,
-        use_bwrap=cfg.lean_use_bwrap,
+        use_bwrap=cfg.use_bwrap,
     )
     mw_gemini = gemini or GeminiService(cfg)
-    limiter = _RateLimiter(cfg.max_requests_per_min)
+    limiter = _RateLimiter(cfg.rate_limit_rpm)
 
     mw_store.seed_curated_solutions(mw_gemini.embed_proof_style)
 
@@ -267,7 +266,7 @@ def create_app(
                 "embedding": cfg.model_embedding,
             },
             "lean_kernel": mw_verifier.status(),
-            "storage": cfg.storage_backend,
+            "storage": cfg.storage,
         }
 
     # --- Sequents ---
@@ -818,7 +817,7 @@ def create_app(
         pass
 
     # --- Serve compiled Flutter Web (--wasm) static bundle if present ---
-    dist_dir = cfg.frontend_dist_dir
+    dist_dir = cfg.frontend_dist
     if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
 
         @app.get("/")
@@ -828,6 +827,3 @@ def create_app(
         app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="flutter_web")
 
     return app
-
-
-app = create_app()

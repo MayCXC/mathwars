@@ -58,7 +58,7 @@ External coding agents (`npx add-mcp "<origin>/mcp"`) and the in-browser `Agent 
 .venv/bin/pytest -v
 
 # Run local server
-GEMINI_API_KEY=... .venv/bin/uvicorn mathwars.app:app --reload --port 8080
+GEMINI_API_KEY=... .venv/bin/uvicorn --factory mathwars.app:create_app --reload --port 8080
 
 # Flutter Web (--wasm) analyzer, widget tests, and release bundle
 cd frontend

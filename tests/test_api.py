@@ -64,29 +64,23 @@ class _MockLeanVerifier(LeanKernelVerifier):
 
 def _make_test_client(tmp_path: Path) -> TestClient:
     cfg = Settings(
-        gemini_api_key="",
-        model_interactive="gemini-helium",
-        model_deep="gemini-4-neon",
-        model_decision="gemini-decision-2",
-        model_embedding="gemini-embedding-2",
         embedding_dim=64,
-        lean_env_dir=tmp_path,
+        lean_env=tmp_path,
         lean_timeout_s=5.0,
-        lean_use_bwrap=False,
-        storage_backend="sqlite",
+        use_bwrap=False,
+        storage="sqlite",
         sqlite_path=tmp_path / "test_mathwars.db",
-        firestore_project="",
-        firestore_collection_prefix="test_",
+        firestore_prefix="test_",
         session_secret="test-secret",
-        max_requests_per_min=100,
-        frontend_dist_dir=tmp_path / "no_dist",
+        rate_limit_rpm=100,
+        frontend_dist=tmp_path / "no_dist",
     )
     store = MathWarsStore(backend="sqlite", sqlite_path=cfg.sqlite_path, embedding_dim=64)
     app = create_app(
         settings=cfg,
         store=store,
         verifier=_MockLeanVerifier(),
-        gemini=GeminiService(cfg),
+        gemini=GeminiService(cfg, enabled=False),
     )
     return TestClient(app)
 
@@ -236,3 +230,31 @@ def test_builtin_mcp_catalog_prompts_memory_and_tool_agent(tmp_path: Path) -> No
     r_del = client.delete(f"/api/memory/{saved_mem['id']}")
     assert r_del.status_code == 200
     assert r_del.json()["deleted"] is True
+
+
+def test_pydantic_settings_and_native_genai_env_precedence(monkeypatch) -> None:
+    monkeypatch.setenv("MATHWARS_STORAGE", "firestore")
+    monkeypatch.setenv("MATHWARS_USE_BWRAP", "false")
+    monkeypatch.setenv("MATHWARS_RATE_LIMIT_RPM", "120")
+    cfg = Settings()
+    assert cfg.storage == "firestore"
+    assert cfg.use_bwrap is False
+    assert cfg.rate_limit_rpm == 120
+    assert not hasattr(cfg, "gemini_api_key")
+    assert not hasattr(cfg, "firestore_project")
+
+    # Verify GeminiService delegates credential detection directly to google.genai.Client()
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    assert GeminiService(cfg).configured is False
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    svc_gemini = GeminiService(cfg)
+    assert svc_gemini.configured is True
+    assert svc_gemini._get_client()._api_client.api_key == "test-gemini-key"
+
+    # Official google-genai precedence: GOOGLE_API_KEY overrides GEMINI_API_KEY when both exist
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-google-key")
+    svc_both = GeminiService(cfg)
+    assert svc_both._get_client()._api_client.api_key == "test-google-key"
