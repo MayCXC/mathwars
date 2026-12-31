@@ -1,19 +1,12 @@
 # Reproducible multi-stage OCI Containerfile/Dockerfile for MathWars
-# 100% official first-party base images & toolchains:
-#   1. Official Debian + official flutter/flutter 3.41.6 (`flutter build web --wasm --release`)
-#   2. Official Debian + official leanprover/elan Lean 4 v4.37.1 (bundled `lean-beam`) + MathWarsLib `.olean`
+# References:
+#   1. Google Cloud official Flutter on Cloud Run guide (`ghcr.io/cirruslabs/flutter`):
+#      https://cloud.google.com/blog/topics/developers-practitioners/flutter-on-cloud-run-full-stack-dart-architecture
+#   2. Official leanprover/elan Lean 4 v4.37.1 (with bundled `lean-beam`) + precompiled MathWarsLib `.olean`
 #   3. Official Python 3.12 + FastAPI + google-genai>=3.2 + SymPy + Firestore + stateless MCP on Cloud Run
 
 # --- Stage 1: Flutter Web (--wasm) build ---
-FROM debian:bookworm-slim AS flutter_builder
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl git unzip xz-utils zip libglu1-mesa \
-    && rm -rf /var/lib/apt/lists/*
-RUN git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git /opt/flutter \
-    && git config --global --add safe.directory /opt/flutter
-ENV PATH="/opt/flutter/bin:/opt/flutter/bin/cache/dart-sdk/bin:${PATH}"
-RUN flutter config --no-analytics && flutter precache --web
+FROM ghcr.io/cirruslabs/flutter:3.41.6 AS flutter_builder
 WORKDIR /app/frontend
 COPY frontend/pubspec.yaml frontend/pubspec.lock* ./
 RUN flutter pub get
