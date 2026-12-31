@@ -1,4 +1,4 @@
-"""End-to-end API, zero-trust Lean kernel guardrail, gallery unlock, and MCP tests."""
+"""End-to-end API, Proof-DAG CRDT, zero-trust Lean kernel guardrail, Clear/Clever Solutions, and MCP tests."""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ class _MockLeanVerifier(LeanKernelVerifier):
                 verified=False,
                 kernel_available=True,
                 elapsed_ms=2,
+                proof_state={"goals": []},
                 error_reason=errs[0],
             )
         if "FAIL_KERNEL" in tactic_body:
@@ -48,6 +49,7 @@ class _MockLeanVerifier(LeanKernelVerifier):
                 verified=False,
                 kernel_available=True,
                 elapsed_ms=3,
+                proof_state={"goals": []},
                 error_reason="type mismatch",
             )
         return VerificationResult(
@@ -56,6 +58,7 @@ class _MockLeanVerifier(LeanKernelVerifier):
             elapsed_ms=4,
             axioms=("propext", "Quot.sound"),
             constructive=True,
+            proof_state={"goals": []},
         )
 
 
@@ -92,62 +95,87 @@ def test_static_anti_cheat_guardrails() -> None:
     assert static_check_proof_body("sorry", allow_sorry=False)
     assert static_check_proof_body("native_decide", allow_sorry=False)
     assert static_check_proof_body("axiom cheat : False", allow_sorry=False)
-    assert static_check_proof_body("IO.println \"hi\"", allow_sorry=False)
+    assert static_check_proof_body('IO.println "hi"', allow_sorry=False)
     assert static_check_proof_body("  -- comment with sorry ignored\n  omega", allow_sorry=False) == []
 
 
-def test_codewars_solve_unlock_vote_and_canonical_grouping(tmp_path: Path) -> None:
+def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path) -> None:
     client = _make_test_client(tmp_path)
 
-    # 1. Zero login wall: anonymous visitor immediately lists Katas and receives guest cookie
-    r_list = client.get("/api/katas")
+    # 1. Zero login wall: anonymous visitor immediately lists Sequents across 4 Theories
+    r_list = client.get("/api/sequents")
     assert r_list.status_code == 200
-    katas = r_list.json()["katas"]
-    assert len(katas) == 12
-    kata_id = "fitch_hypothetical_syllogism"
+    sequents = r_list.json()["sequents"]
+    assert len(sequents) == 12
+    seq_id = "fitch_hypothetical_syllogism"
 
-    # 2. Solutions Gallery is LOCKED before solving (Codewars invariant)
-    r_locked = client.get(f"/api/katas/{kata_id}/solutions")
+    # 2. Fetch Sequent detail + content-addressed root Proof-DAG state
+    r_seq = client.get(f"/api/sequents/{seq_id}")
+    assert r_seq.status_code == 200
+    seq = r_seq.json()
+    assert isinstance(seq["signature_math_json"], list)
+    root_state_id = seq["root_state_id"]
+
+    # 3. Step Proof-DAG via homoiconic Level-2 S-expression op
+    r_step = client.post(
+        "/api/dag/step",
+        json={
+            "sequent_id": seq_id,
+            "parent_state_id": root_state_id,
+            "op": '(@add claim "P -> P" Have "intro hp; exact hp")',
+            "verify_kernel": True,
+        },
+    )
+    assert r_step.status_code == 200
+    child_node = r_step.json()["node"]
+    assert child_node["parent_id"] == root_state_id
+    assert len(r_step.json()["nodes"]) >= 2
+
+    # 4. Solutions view is LOCKED before solving
+    r_locked = client.get(f"/api/sequents/{seq_id}/solutions")
     assert r_locked.status_code == 200
     assert r_locked.json()["unlocked"] is False
 
-    # 3. Attempting to cheat with `sorry` fails verification
-    r_bad = client.post("/api/proof/submit", json={"kata_id": kata_id, "lean_body": "  sorry"})
+    # 5. Attempting to cheat with `sorry` fails verification
+    r_bad = client.post("/api/proof/submit", json={"sequent_id": seq_id, "lean_body": "  sorry"})
     assert r_bad.status_code == 200
     assert r_bad.json()["accepted"] is False
 
-    # 4. Submitting a valid proof verifies & unlocks the gallery
+    # 6. Submitting a valid proof verifies & unlocks Solutions
     valid_lean = "  intro hp\n  have hq : Q := by exact hpq hp\n  exact hqr hq"
     r_sub = client.post(
         "/api/proof/submit",
         json={
-            "kata_id": kata_id,
+            "sequent_id": seq_id,
             "lean_body": valid_lean,
             "author_label": "Tester",
-            "commentary": "Clean Fitch proof",
+            "commentary": "Clean Fitch subordinate proof",
         },
     )
     assert r_sub.status_code == 200
     sub = r_sub.json()
     assert sub["accepted"] is True
-    # Alpha-equivalent to the seeded Fitch solution -> grouped cleanly!
     assert sub["solver_count"] >= 2
+    assert sub["sheet"]["val4_summary"]["T"] >= 1
 
-    # 5. Solutions Gallery is now UNLOCKED and ranked by RACE+RM3+MMR
-    r_gal = client.get(f"/api/katas/{kata_id}/solutions?axis=best_practice&mmr_lambda=0.7")
+    # 7. Solutions are now UNLOCKED and ranked by RACE+RM3+MMR on Clear / Clever axes
+    r_gal = client.get(f"/api/sequents/{seq_id}/solutions?axis=clear&mmr_lambda=0.7")
     assert r_gal.status_code == 200
     gal = r_gal.json()
     assert gal["unlocked"] is True
     assert len(gal["solutions"]) >= 2
     assert gal["ranking_engine"] == "RACE-LSH-KDE + RM3 + MMR"
 
-    # 6. Dual-axis voting works after solve
+    # 8. Clear & Clever voting works after solve
     sol_id = gal["solutions"][0]["id"]
-    r_vote = client.post(f"/api/solutions/{sol_id}/vote", json={"axis": "best_practice", "value": 1.0})
+    r_vote = client.post(f"/api/solutions/{sol_id}/vote", json={"axis": "clear", "value": 1.0})
     assert r_vote.status_code == 200
     assert r_vote.json()["applied_damping_weight"] > 0.0
 
-    # 7. Applied Algebra REPL endpoint works end-to-end
+    # 9. Explanaria + SymPy MathJSON endpoint works end-to-end
     r_alg = client.post("/api/algebra/eval", json={"expression": "2*a*x <= x^2 + a^2", "params": {"a": 1.5}})
     assert r_alg.status_code == 200
-    assert len(r_alg.json()["plot"]["series"]) == 2
+    alg_json = r_alg.json()
+    assert len(alg_json["plot"]["series"]) == 2
+    assert isinstance(alg_json["plot"]["series"][0]["math_json"], list)
+    assert isinstance(alg_json["pods"][0]["math_json"], list)

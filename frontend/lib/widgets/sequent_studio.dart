@@ -3,21 +3,21 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 
-/// Kata Studio dialog: turn a plain-English math conjecture into a Lean 4 kernel-verified Kata.
-class KataStudioDialog extends StatefulWidget {
-  const KataStudioDialog({super.key, required this.api});
+/// Sequent Studio dialog: turn a mathematical conjecture into a Lean 4 kernel-verified Sequent.
+class SequentStudioDialog extends StatefulWidget {
+  const SequentStudioDialog({super.key, required this.api});
 
   final MathWarsApiClient api;
 
   @override
-  State<KataStudioDialog> createState() => _KataStudioDialogState();
+  State<SequentStudioDialog> createState() => _SequentStudioDialogState();
 }
 
-class _KataStudioDialogState extends State<KataStudioDialog> {
+class _SequentStudioDialogState extends State<SequentStudioDialog> {
   final TextEditingController _promptCtrl = TextEditingController();
   bool _busy = false;
   String? _status;
-  KataModel? _created;
+  SequentModel? _created;
 
   @override
   void dispose() {
@@ -30,17 +30,19 @@ class _KataStudioDialogState extends State<KataStudioDialog> {
     if (text.isEmpty) return;
     setState(() {
       _busy = true;
-      _status = 'Synthesizing theorem with Gemini Interactions API and verifying in Lean 4...';
+      _status = 'Synthesizing sequent with Gemini Interactions API and verifying in Lean 4...';
     });
     try {
-      final res = await widget.api.generateKata(text);
+      final res = await widget.api.generateSequent(text);
       final ver = VerificationResultModel.fromJson(
         Map<String, dynamic>.from(res['verification'] as Map),
       );
-      if (res['published_kata'] is Map) {
-        final kata = KataModel.fromJson(Map<String, dynamic>.from(res['published_kata'] as Map));
+      if (res['published_sequent'] is Map) {
+        final seq = SequentModel.fromJson(
+          Map<String, dynamic>.from(res['published_sequent'] as Map),
+        );
         setState(() {
-          _created = kata;
+          _created = seq;
           _busy = false;
           _status = 'Kernel verified (${ver.elapsedMs}ms) and published!';
         });
@@ -62,7 +64,7 @@ class _KataStudioDialogState extends State<KataStudioDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       backgroundColor: const Color(0xFF131822),
-      title: const Text('Kata Studio (Gemini → Lean 4 Kernel)'),
+      title: const Text('Sequent Studio (Gemini → Lean 4 Kernel)'),
       content: SizedBox(
         width: 520,
         child: Column(
@@ -70,9 +72,9 @@ class _KataStudioDialogState extends State<KataStudioDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             const Text(
-              'Describe a mathematical identity, inequality, or counterexample challenge. '
+              'Describe an algebraic identity, inequality, or countermodel challenge. '
               'Gemini drafts the locked Lean 4 signature and reference proof; MathWars publishes '
-              'it only if the Lean 4 kernel verifies 0 sorry and standard axioms.',
+              'the Sequent only if the Lean 4 kernel verifies 0 sorry and standard axioms.',
               style: TextStyle(fontSize: 12.5, color: Color(0xFF94A3B8)),
             ),
             const SizedBox(height: 12),
@@ -100,7 +102,7 @@ class _KataStudioDialogState extends State<KataStudioDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(_created),
-          child: Text(_created != null ? 'Open Kata' : 'Close'),
+          child: Text(_created != null ? 'Open Sequent' : 'Close'),
         ),
         if (_created == null)
           FilledButton(

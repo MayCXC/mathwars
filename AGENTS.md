@@ -1,4 +1,4 @@
-# MathWars — Agent & Engineering Guidelines
+# MathWars: Agent & Engineering Guidelines
 
 ## Gemini API Rules (Google Official Builder Guides, Dec 2026)
 - Consult the `gemini-docs` MCP server (`gemini_search_docs` / `gemini_get_doc`) or `https://aistudio.google.com/llms.txt` before changing Gemini API code.
@@ -11,8 +11,9 @@
 - Apply exponential backoff with jitter on HTTP 429 / 503.
 
 ## Architecture Invariants
-- **Zero-trust verification:** Only the Lean 4 kernel (`0 sorry`, standard axioms `[propext, Classical.choice, Quot.sound]` only) stamps a Kata submission verified. Gemini never validates proofs.
-- **Bidirectional Fitch <-> Lean 4:** Every visual Fitch proof compiles cleanly to valid Lean 4; every Lean 4 proof parses back into a structured Fitch scope tree.
-- **Agent & human agnostic ranking:** Never expose binary "human/bot" badges or block agents. Compute opaque viewer-matched ratings via RACE sketches (SimHash LSH-KDE + sublinear swarm-density damping) + RM3 profile interpolation + MMR diversity reranking over `gemini-embedding-2` + `gemini-decision-2` style vectors.
-- **Minimal dependencies:** References (Desmos, WolframAlpha, Codewars, lean4game, proof-finder, lean-beam) inform semantics and UX; keep direct runtime dependencies minimal and reproducible via `Dockerfile` + `cloudbuild.yaml`.
-- **Zero login wall:** Anonymous visitors (including hackathon judges in incognito) can solve Katas, use the Fitch + Algebra REPL, verify in Lean 4, and unlock the Solutions Gallery immediately.
+- **Single Backend AST (`MathJSON` + `lean-beam` `ProofState`):** Python owns the sole mathematical parser, emitting normative `MathJSON` (`https://cortexjs.io/math-json/`) and `lean-beam` (`Beam/LSP/Lib/Goal.lean`) `ProofState` JSON. Flutter renders `MathJSON` trees directly as native widgets (Option A) with zero client-side parser and zero external math packages.
+- **Zero-trust verification:** Only the Lean 4 kernel (`0 sorry`, standard axioms `[propext, Classical.choice, Quot.sound]` only) promotes a cell to Belnap `T` (`Proved`) and accepts a Sequent Solution. Gemini never validates proofs.
+- **Homoiconic Fitch-Spreadsheet + Belnap A4 4VL + Reflective Tower:** Every row in a `Sheet` is a flat `Cell` evaluated through Fitch 1952 subordinate-bar visibility, exact `Fraction` Belnap/Dunn $\mathbf{A4}$ four-valued logic (`T` Proved, `F` Refuted, `B` Overdetermined, `N` Underdetermined), Explanaria `Domain -> Transformation -> Output` projections, and Level-2 homoiconic `@ops` (`@add`, `@edit`, `@indent`, `@domain`, `@plot`, `@invert`, `@lean`, `@fitch`).
+- **Content-addressed Proof-DAG CRDT:** Partial derivations form an immutable content-addressed join-semilattice CRDT (`state_id = SHA256(sequent_id, parent_id, canonical_op)`) in Cloud Firestore / SQLite, stepped identically by browser UI, online PUCT MCTS, and stateless `/mcp`.
+- **Agent & human agnostic ranking:** Never expose binary "human/bot" badges or block agents. Compute opaque viewer-matched `Clear` and `Clever` ratings via RACE sketches (SimHash LSH-KDE + sublinear swarm-density damping) + RM3 profile interpolation + MMR diversity reranking.
+- **First-party minimal dependencies & zero login wall:** Keep `pubspec.yaml`, `pyproject.toml`, and `Dockerfile` strictly on official first-party / institutional OSS packages; anonymous visitors solve Sequents and unlock Solutions immediately.

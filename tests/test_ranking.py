@@ -64,8 +64,8 @@ def test_opaque_neurotype_matching_and_agent_swarm_damping() -> None:
     for i in range(15):
         v = _perturb(human_manifold, 0.08, 1000 + i)
         density.insert(v, 1.0)
-        sol_fitch.record_vote(axis="best_practice", voter_style_vec=v, value=1.0, density_sketch=density)
-        sol_golf.record_vote(axis="best_practice", voter_style_vec=v, value=0.0, density_sketch=density)
+        sol_fitch.record_vote(axis="clear", voter_style_vec=v, value=1.0, density_sketch=density)
+        sol_golf.record_vote(axis="clear", voter_style_vec=v, value=0.0, density_sketch=density)
 
     # 500 tightly-clustered high-volume agent accounts flood the agent manifold
     # and upvote Golf (1.0) while downvoting Fitch (0.0)
@@ -73,8 +73,8 @@ def test_opaque_neurotype_matching_and_agent_swarm_damping() -> None:
     for i in range(500):
         v = _perturb(agent_manifold, 0.03, 2000 + i)
         density.insert(v, 1.0)
-        w = sol_golf.record_vote(axis="best_practice", voter_style_vec=v, value=1.0, density_sketch=density)
-        sol_fitch.record_vote(axis="best_practice", voter_style_vec=v, value=0.0, density_sketch=density)
+        w = sol_golf.record_vote(axis="clear", voter_style_vec=v, value=1.0, density_sketch=density)
+        sol_fitch.record_vote(axis="clear", voter_style_vec=v, value=0.0, density_sketch=density)
         weights.append(w)
 
     # Sublinear damping: later swarm votes get progressively damped
@@ -82,15 +82,15 @@ def test_opaque_neurotype_matching_and_agent_swarm_damping() -> None:
 
     # Human viewer: Fitch strictly beats Golf despite 500 vs 15 raw vote disparity!
     human_viewer = _perturb(human_manifold, 0.05, 9999)
-    h_fitch = sol_fitch.rating_for_viewer(axis="best_practice", viewer_style_vec=human_viewer)
-    h_golf = sol_golf.rating_for_viewer(axis="best_practice", viewer_style_vec=human_viewer)
+    h_fitch = sol_fitch.rating_for_viewer(axis="clear", viewer_style_vec=human_viewer)
+    h_golf = sol_golf.rating_for_viewer(axis="clear", viewer_style_vec=human_viewer)
     assert h_fitch > 0.75
     assert h_fitch > h_golf + 0.40
 
     # Agent viewer: Golf strictly beats Fitch!
     agent_viewer = _perturb(agent_manifold, 0.03, 8888)
-    a_fitch = sol_fitch.rating_for_viewer(axis="best_practice", viewer_style_vec=agent_viewer)
-    a_golf = sol_golf.rating_for_viewer(axis="best_practice", viewer_style_vec=agent_viewer)
+    a_fitch = sol_fitch.rating_for_viewer(axis="clear", viewer_style_vec=agent_viewer)
+    a_golf = sol_golf.rating_for_viewer(axis="clear", viewer_style_vec=agent_viewer)
     assert a_golf > 0.75
     assert a_golf > a_fitch + 0.40
 

@@ -1,43 +1,71 @@
 # MathWars
 
-Interactive Fitch-notation algebra & Lean 4 formal verification arena built for *Build the future with the Gemini API*.
+Homoiconic Fitch-spreadsheet, Explanaria domain grapher, and Lean 4 formal verification arena powered by the Gemini API.
 
-## Architecture
+## System Construction
 
-- **Frontend (`frontend/`, Flutter Web `--wasm`):** Recursive `FitchScope` / `FitchLine` editor with our pure-Flutter structured `MathView` LaTeX renderer (only `flutter` + `http`, zero fragile third-party math/keyboard deps), compact custom logic/algebra symbol bar, bidirectional Raw Lean 4 toggle, pure-Dart `CustomPainter` reactive 2D algebra grapher with parameter sliders, WolframAlpha-style SymPy symbolic pods, and Codewars-style post-solve Solutions Gallery.
-- **Zero-Trust Verification Kernel (`lean_env/`, `backend/mathwars/lean_kernel.py`):** Precompiled Lean 4 `v4.37.1` (with bundled `lean-beam`) + lightweight `MathWarsLib` prelude. Locks theorem signatures by SHA-256, rejects `sorry`/`axiom`/`unsafe`/`native_decide`, and audits `#print axioms` (`propext`, `Classical.choice`, `Quot.sound` only).
-- **Runtime Gemini API (`backend/mathwars/gemini_service.py`, `google-genai >= 3.2.0`):**
-  - **Interactions API** (`gemini-helium` / `gemini-4-neon`, stateful `previous_interaction_id`, structured Pydantic JSON outputs): informal Fitch/algebra step $\to$ Lean 4 tactic compiler with immediate kernel probe, bidirectional proof annotation, and Kata Studio.
-  - **Decisions API** (`gemini-decision-2`, `v1beta`, 0 output tokens): calibrated parallel rubric scoring (`pedagogical_clarity`, `conciseness`, `uses_blackbox_sledgehammer`, `strategy_family`).
-  - **Embeddings API** (`gemini-embedding-2`, 768-dim auto-normalized vectors): proof-style embeddings for opaque viewer-matched ranking.
-- **Opaque Agent & Human Agnostic Ranking (`backend/mathwars/ranking.py`):**
-  - **RACE sketches** (SimHash LSH-indexed KDE, Coleman & Shrivastava WWW '20) + harmonic inverse-density damping ($w(d) = 1/(1+d) \implies O(\ln N)$ swarm mass) so high-volume low-density agent swarms never drown out sparse human clusters without banning or labeling agents.
-  - **RM3** profile interpolation + **MMR** diversity reranking to cross-pollinate orthogonal proof ideas across clusters.
-- **Agent-Native MCP Endpoint (`/mcp`):** Official `mcp` 2.x `MCPServer` over stateless Streamable HTTP so autonomous agents solve, verify, and vote on the exact same Katas as humans.
+### 1. Single Backend AST (`MathJSON` + `lean-beam` `ProofState`)
+All mathematical parsing lives in a single recursive-descent engine (`backend/mathwars/mathjson.py`, `backend/mathwars/sheet.py`). Every expression projects into normative [MathJSON](https://cortexjs.io/math-json/) S-expressions (`["LessEqual", ["Multiply", 2, "a", "x"], ["Add", ["Power", "x", 2], ["Power", "a", 2]]]`, with `{"num": "..."}` arbitrary-precision integers and `["Rational", p, q]` exact rationals), while proof obligations conform to `lean-beam`'s `Beam.LSP.Lib.ProofState` (`{"goals": [{"userName", "goalPrefix", "target", "target_math_json", "hyps": [...]}]}`).
 
-## Local Development
+### 2. Flat `Sheet` Reducer, Belnap $\mathbf{A4}$ Four-Valued Logic, and Reflective `@ops`
+Every derivation state is a flat `Cell` array (`domain` | `hypothesis` | `let` | `claim` | `calc` | `goal`) processed by four decoupled passes on every `reduce_sheet(Sheet, Op)` step:
+
+1. **Homoiconic Bijection:** Canonical Fitch 1952 subordinate-bar text (`1 | | h1 : 2*a*b <= a*a + b*b [Have]`) $\leftrightarrow$ `Sheet` $\leftrightarrow$ indented Lean 4 tactic body with line-level source maps.
+2. **Subordinate-Bar Citation Visibility:** Verifies every cited reference in row $`j`$ belongs to an un-discharged enclosing vertical bar:
+```math
+\min_{k \in [i,\, j]} \mathrm{depth}[k] \ge \mathrm{depth}[i]
+```
+3. **Exact Rational Belnap/Dunn $\mathbf{A4}$ Sweep:** Evaluates active enclosing hypotheses $`\Gamma`$ and row $`\varphi`$ in exact `fractions.Fraction` arithmetic across flagged Explanaria `Domain` intervals:
+   - `T` (`Proved`): Verified by the Lean 4 kernel (`0 sorry`, standard axioms `propext`, `Classical.choice`, `Quot.sound` only).
+   - `F` (`Refuted`): Exact countermodel $`w_-`$ satisfies $`\Gamma(w_-) \land \neg\varphi(w_-)`$ with no satisfying witness $`w_+`$. Enables reflective `(@invert id)` negation.
+   - `B` (`Overdetermined`): Both $`w_+`$ ($`\Gamma \land \varphi`$) and $`w_-`$ ($`\Gamma \land \neg\varphi`$) exist (independence relative to $`\Gamma`$, blocking spurious negation traps), or $`\Gamma`$ is contradictory inside a `¬I` subordinate proof.
+   - `N` (`Underdetermined`): Unfalsified intermediate awaiting kernel proof.
+4. **Reflective Level-2 Tower:** UI buttons, the REPL command bar, online MCTS, and `/mcp` agents dispatch the same homoiconic S-expression operations (`@add`, `@edit`, `@delete`, `@indent`, `@subproof`, `@domain`, `@plot`, `@invert`, `@lean`, `@fitch`).
+
+### 3. Content-Addressed Proof-DAG CRDT & Online PUCT MCTS
+Partial derivations form an immutable content-addressed join-semilattice CRDT in Cloud Firestore (and SQLite locally):
+
+```math
+\mathrm{state\_id} = \mathrm{SHA256}(\mathrm{sequent\_id},\; \mathrm{parent\_id},\; \mathrm{canonical\_op})
+```
+
+Node sets and `children_ids` merge by set union; `(visits, value_sum)` merges by commutative addition (`Firestore.Increment`). Online PUCT MCTS expands candidate `@ops` via the **Gemini Interactions API** (`gemini-helium` / `gemini-4-neon`), pre-prunes `F` and `B` candidates in `<1ms` via the Belnap $\mathbf{A4}$ sweep before invoking Lean / `lean-beam`, and evaluates open proof states in 0 output tokens via the **Gemini Decisions API** (`gemini-decision-2`).
+
+### 4. Option A Native Flutter WASM Projector (`frontend/`)
+Flutter Web (`--wasm`) renders normative `MathJSON` trees directly into native widgets (`MathJsonView`) with semantic sub-expression hit-testing, 60fps local `MathJSON` slider evaluation on the Explanaria `CustomPainter` canvas, and reactive `StreamBuilder` synchronization over `cloud_firestore` `.snapshots()` — with zero client-side string parser and zero external math packages (`flutter`, `cupertino_icons`, `http`, `firebase_core`, `cloud_firestore`).
+
+### 5. Opaque RACE + RM3 + MMR `Clear` & `Clever` Ranking
+Post-solve **Solutions** rank without human/bot badges or agent bans:
+- **Embeddings:** `gemini-embedding-2` (768-dim unit vectors with `task: clustering | query: ...` prefixes).
+- **RACE LSH-KDE Sketches:** Streaming SimHash count-estimator arrays with harmonic inverse-density damping:
+```math
+w(d) = \frac{1}{1 + d}, \qquad \sum_{i=0}^{N-1} \frac{1}{1 + i} = H_N = \Theta(\ln N)
+```
+- **RM3 + MMR:** Viewer-neighborhood interpolation paired with Maximal Marginal Relevance diversity reranking across `Clear` and `Clever` axes.
+
+## Verification & Build
 
 ```bash
-# Backend tests
-uv pip install --python .venv/bin/python -e ".[dev]"
+# Backend lint & test suite
+.venv/bin/ruff check --select E,F,I backend tests
 .venv/bin/pytest -v
 
-# Run backend locally (SQLite dev store)
+# Run local server
 GEMINI_API_KEY=... .venv/bin/uvicorn mathwars.app:app --reload --port 8080
 
-# Flutter Web WASM build
+# Flutter Web (--wasm) analyzer, widget tests, and release bundle
 cd frontend
+flutter analyze
 flutter test
 flutter build web --wasm --release
 ```
 
-## Reproducible Container & Google Cloud CI/CD
-
-Test the full Linux OCI image (Flutter WASM + Lean 4 v4.37.1 + Python backend) locally with Apple `container`:
+## Container & Google Cloud Deployment
 
 ```bash
+# Reproducible multi-stage OCI build (Debian + official Flutter 3.41.6 + Lean 4 v4.37.1 + Python 3.12)
 container build -t mathwars:local .
 container run --rm -p 8080:8080 -e GEMINI_API_KEY=... mathwars:local
 ```
 
-Deploy reproducibly from Git via Google Cloud Build (`cloudbuild.yaml`) $\to$ Artifact Registry $\to$ Cloud Run + Cloud Firestore (Native mode) + Secret Manager.
+Google Cloud Build (`cloudbuild.yaml`) builds and deploys the container image to Cloud Run wired to Cloud Firestore (Native mode) and Secret Manager.

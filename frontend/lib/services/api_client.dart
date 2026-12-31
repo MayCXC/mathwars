@@ -53,27 +53,68 @@ class MathWarsApiClient {
 
   Future<Map<String, dynamic>> getHealth() => _get('/api/health');
 
-  Future<List<KataModel>> listKatas() async {
-    final data = await _get('/api/katas');
-    return ((data['katas'] as List?) ?? const [])
-        .map((e) => KataModel.fromJson(Map<String, dynamic>.from(e as Map)))
+  Future<List<SequentModel>> listSequents() async {
+    final data = await _get('/api/sequents');
+    return ((data['sequents'] as List?) ?? const [])
+        .map((e) => SequentModel.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();
   }
 
-  Future<KataModel> getKata(String kataId) async {
-    final data = await _get('/api/katas/$kataId');
-    return KataModel.fromJson(data);
+  Future<SequentModel> getSequent(String sequentId) async {
+    final data = await _get('/api/sequents/$sequentId');
+    return SequentModel.fromJson(data);
   }
 
-  Future<Map<String, dynamic>> syncFitch({
+  Future<List<ProofNodeModel>> getSequentDag(String sequentId) async {
+    final data = await _get('/api/sequents/$sequentId/dag');
+    return ((data['nodes'] as List?) ?? const [])
+        .map((e) => ProofNodeModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  Future<({ProofNodeModel node, List<ProofNodeModel> nodes})> stepDag({
+    required String sequentId,
+    String? parentStateId,
+    required dynamic op,
+    bool verifyKernel = false,
+  }) async {
+    final data = await _post('/api/dag/step', {
+      'sequent_id': sequentId,
+      'parent_state_id': ?parentStateId,
+      'op': op,
+      'verify_kernel': verifyKernel,
+    });
+    final node = ProofNodeModel.fromJson(Map<String, dynamic>.from(data['node'] as Map));
+    final nodes = ((data['nodes'] as List?) ?? const [])
+        .map((e) => ProofNodeModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+    return (node: node, nodes: nodes);
+  }
+
+  Future<Map<String, dynamic>> searchDagMcts({
+    required String sequentId,
+    required String rootStateId,
+    int rollouts = 2,
+  }) =>
+      _post('/api/dag/mcts', {
+        'sequent_id': sequentId,
+        'root_state_id': rootStateId,
+        'rollouts': rollouts,
+      });
+
+  Future<Map<String, dynamic>> syncSheet({
+    required String theoremName,
     required String theoremSignature,
     String? leanBody,
-    FitchScope? fitchTree,
+    String? homoiconicFitch,
+    SheetModel? sheet,
   }) =>
-      _post('/api/fitch/sync', {
+      _post('/api/sheet/sync', {
+        'theorem_name': theoremName,
         'theorem_signature': theoremSignature,
         'lean_body': ?leanBody,
-        if (fitchTree != null) 'fitch_tree': fitchTree.toJson(),
+        'homoiconic_fitch': ?homoiconicFitch,
+        if (sheet != null) 'sheet': sheet.toJson(),
       });
 
   Future<AlgebraEvalResult> evalAlgebra({
@@ -92,44 +133,48 @@ class MathWarsApiClient {
   }
 
   Future<Map<String, dynamic>> verifyProof({
-    required String kataId,
+    required String sequentId,
+    String? stateId,
     String? leanBody,
-    FitchScope? fitchTree,
+    SheetModel? sheet,
     bool allowSorry = true,
   }) =>
       _post('/api/proof/verify', {
-        'kata_id': kataId,
+        'sequent_id': sequentId,
+        'state_id': ?stateId,
         'lean_body': ?leanBody,
-        if (fitchTree != null) 'fitch_tree': fitchTree.toJson(),
+        if (sheet != null) 'sheet': sheet.toJson(),
         'allow_sorry': allowSorry,
       });
 
   Future<Map<String, dynamic>> submitProof({
-    required String kataId,
+    required String sequentId,
+    String? stateId,
     String? leanBody,
-    FitchScope? fitchTree,
+    SheetModel? sheet,
     String authorLabel = '',
     String commentary = '',
   }) =>
       _post('/api/proof/submit', {
-        'kata_id': kataId,
+        'sequent_id': sequentId,
+        'state_id': ?stateId,
         'lean_body': ?leanBody,
-        if (fitchTree != null) 'fitch_tree': fitchTree.toJson(),
+        if (sheet != null) 'sheet': sheet.toJson(),
         'author_label': authorLabel,
         'commentary': commentary,
         'channel': 'web',
       });
 
-  Future<GalleryResponse> getSolutions({
-    required String kataId,
+  Future<SolutionsResponseModel> getSolutions({
+    required String sequentId,
     String axis = 'balanced',
     double mmrLambda = 0.72,
   }) async {
-    final data = await _get('/api/katas/$kataId/solutions', {
+    final data = await _get('/api/sequents/$sequentId/solutions', {
       'axis': axis,
       'mmr_lambda': mmrLambda.toStringAsFixed(2),
     });
-    return GalleryResponse.fromJson(data);
+    return SolutionsResponseModel.fromJson(data);
   }
 
   Future<Map<String, dynamic>> voteSolution({
@@ -140,7 +185,7 @@ class MathWarsApiClient {
       _post('/api/solutions/$solutionId/vote', {'axis': axis, 'value': value});
 
   Future<Map<String, dynamic>> compileStep({
-    required String kataId,
+    required String sequentId,
     required String currentLeanBody,
     required String stepRequest,
     String kernelError = '',
@@ -148,7 +193,7 @@ class MathWarsApiClient {
     bool deep = false,
   }) =>
       _post('/api/ai/compile-step', {
-        'kata_id': kataId,
+        'sequent_id': sequentId,
         'current_lean_body': currentLeanBody,
         'step_request': stepRequest,
         'kernel_error': kernelError,
@@ -157,11 +202,11 @@ class MathWarsApiClient {
       });
 
   Future<Map<String, dynamic>> annotateProof({
-    required String kataId,
+    required String sequentId,
     required String leanBody,
   }) =>
-      _post('/api/ai/annotate-proof', {'kata_id': kataId, 'lean_body': leanBody});
+      _post('/api/ai/annotate-proof', {'sequent_id': sequentId, 'lean_body': leanBody});
 
-  Future<Map<String, dynamic>> generateKata(String topicPrompt) =>
-      _post('/api/ai/generate-kata', {'topic_prompt': topicPrompt});
+  Future<Map<String, dynamic>> generateSequent(String topicPrompt) =>
+      _post('/api/ai/generate-sequent', {'topic_prompt': topicPrompt});
 }

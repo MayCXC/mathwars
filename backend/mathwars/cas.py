@@ -1,16 +1,17 @@
-"""Applied Algebra & Exploration REPL engine (WolframAlpha pods + Desmos reactive sampling).
+"""Explanaria + SymPy Symbolic Algebra Engine (MathJSON-native, exact Rational 4VL probe).
 
-Uses SymPy safely (no raw `eval`) to provide:
-- Multi-pod symbolic computation (exact LaTeX, simplify, factor, expand, solve, diff)
-- Counterexample search over integers/rationals for algebraic identities and inequalities
-- 2D curve & inequality sampling with parameter substitution for reactive Flutter plotting
+Uses SymPy safely (no raw `eval`) and emits normative MathJSON (`https://cortexjs.io/math-json/`)
+on every symbolic pod and plot series so Flutter's Option A widget renderer and 60fps
+Explanaria grapher require zero client-side string parser.
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
 from collections.abc import Mapping
+from fractions import Fraction
 from typing import Any
 
 import sympy as sp
@@ -19,6 +20,14 @@ from sympy.parsing.sympy_parser import (
     implicit_multiplication_application,
     parse_expr,
     standard_transformations,
+)
+
+from .mathjson import (
+    MathJson,
+    UndecidableTermError,
+    eval_mathjson_exact,
+    expr_to_mathjson,
+    sympy_to_mathjson,
 )
 
 _TRANSFORMS = standard_transformations + (
@@ -56,7 +65,6 @@ _ALLOWED_LOCALS: dict[str, Any] = {
 
 _FORBIDDEN_RE = re.compile(r"__|import|exec|eval|open|os\.|sys\.|lambda|class|def\b", re.IGNORECASE)
 
-
 _GLOBAL_DICT: dict[str, Any] = {
     "__builtins__": {},
     "Symbol": sp.Symbol,
@@ -73,7 +81,6 @@ def _safe_parse(expr_str: str) -> sp.Expr:
         raise ValueError("Expression must be 1..300 characters")
     if _FORBIDDEN_RE.search(text):
         raise ValueError("Disallowed token in mathematical expression")
-    # Convert unicode math operators cleanly
     text = (
         text.replace("−", "-")
         .replace("×", "*")
@@ -87,11 +94,24 @@ def _safe_parse(expr_str: str) -> sp.Expr:
 
 
 def _split_relation(raw: str) -> tuple[str | None, str, str | None]:
+    norm = raw.replace("≤", "<=").replace("≥", ">=").replace("≠", "!=")
     for op in ("<=", ">=", "!=", "==", "<", ">", "="):
-        if op in raw:
-            lhs, rhs = raw.split(op, 1)
+        if op in norm:
+            lhs, rhs = norm.split(op, 1)
             return op, lhs.strip(), rhs.strip()
-    return None, raw.strip(), None
+    return None, norm.strip(), None
+
+
+def _rel_head(op: str) -> str:
+    return {
+        "=": "Equal",
+        "==": "Equal",
+        "!=": "NotEqual",
+        "<=": "LessEqual",
+        "<": "Less",
+        ">=": "GreaterEqual",
+        ">": "Greater",
+    }[op]
 
 
 def evaluate_algebra_repl(
@@ -102,7 +122,7 @@ def evaluate_algebra_repl(
     x_max: float = 8.0,
     samples: int = 240,
 ) -> dict[str, Any]:
-    """Compute WolframAlpha-style symbolic pods + counterexample probe + Desmos-style plot samples."""
+    """Compute symbolic MathJSON pods + exact Belnap 4VL witness probe + Explanaria plot series."""
     raw = (expression or "").strip()
     if not raw:
         raise ValueError("Empty expression")
@@ -113,67 +133,122 @@ def evaluate_algebra_repl(
             param_map[_ALLOWED_LOCALS[k]] = float(v)
 
     op, lhs_s, rhs_s = _split_relation(raw)
-    pods: list[dict[str, str]] = []
+    pods: list[dict[str, Any]] = []
     plot_series: list[dict[str, Any]] = []
     counterexample: dict[str, Any] | None = None
+    val4 = "N"
+    w_pos: dict[str, str] | None = None
+    w_neg: dict[str, str] | None = None
     suggested_lean_step: str = ""
 
     if op is not None and rhs_s is not None:
         lhs = _safe_parse(lhs_s)
         rhs = _safe_parse(rhs_s)
+        lhs_mj = sympy_to_mathjson(lhs)
+        rhs_mj = sympy_to_mathjson(rhs)
+        rel_mj: MathJson = [_rel_head(op), lhs_mj, rhs_mj]
+
         diff = sp.simplify(lhs - rhs)
         diff_expanded = sp.expand(lhs - rhs)
         diff_factored = sp.factor(diff_expanded)
         free_syms = sorted(list((lhs - rhs).free_symbols), key=lambda s: s.name)
 
-        pods.append({"title": "Input", "latex": f"{sp.latex(lhs)} {_op_latex(op)} {sp.latex(rhs)}", "text": raw})
-        pods.append({"title": "Difference (LHS - RHS)", "latex": sp.latex(diff_expanded), "text": str(diff_expanded)})
+        pods.append(
+            {
+                "title": "Input",
+                "math_json": rel_mj,
+                "latex": f"{sp.latex(lhs)} {_op_latex(op)} {sp.latex(rhs)}",
+                "text": raw,
+            }
+        )
+        pods.append(
+            {
+                "title": "Difference (LHS - RHS)",
+                "math_json": sympy_to_mathjson(diff_expanded),
+                "latex": sp.latex(diff_expanded),
+                "text": str(diff_expanded),
+            }
+        )
         if diff_factored != diff_expanded:
-            pods.append({"title": "Factored Difference", "latex": sp.latex(diff_factored), "text": str(diff_factored)})
+            pods.append(
+                {
+                    "title": "Factored Difference",
+                    "math_json": sympy_to_mathjson(diff_factored),
+                    "latex": sp.latex(diff_factored),
+                    "text": str(diff_factored),
+                }
+            )
 
-        if op in ("=", "=="):
-            if diff == 0:
-                pods.append({"title": "Identity Check", "latex": r"\text{Algebraically identical (LHS - RHS} = 0\text{)}", "text": "Identity holds symbolically"})
-                suggested_lean_step = f"have h_id : {lhs_s} = {rhs_s} := by omega"
-            else:
-                sols = _safe_solve(diff, free_syms)
-                if sols is not None:
-                    pods.append({"title": "Solutions", "latex": sp.latex(sols), "text": str(sols)})
-                counterexample = _find_counterexample(op, lhs, rhs, free_syms)
-        else:
-            counterexample = _find_counterexample(op, lhs, rhs, free_syms)
-            if counterexample is None:
-                pods.append({"title": "Probe Status", "latex": r"\text{No counterexample in } [-8, 8]^k", "text": "No counterexample found in grid [-8, 8]"})
-                suggested_lean_step = f"have h_ineq : {lhs_s} {_op_lean(op)} {rhs_s} := by omega"
+        val4, w_pos, w_neg, counterexample = _probe_relation_exact(rel_mj, op, lhs, rhs, free_syms)
+
+        if op in ("=", "==") and diff == 0:
+            val4 = "T"
+            pods.append(
+                {
+                    "title": "Symbolic Identity",
+                    "math_json": ["Equal", sympy_to_mathjson(diff_expanded), 0],
+                    "latex": r"\mathrm{LHS} - \mathrm{RHS} = 0",
+                    "text": "Identity holds algebraically",
+                }
+            )
+            suggested_lean_step = f"have h_id : {lhs_s} = {rhs_s} := by omega"
+        elif op in ("=", "=="):
+            sols = _safe_solve(diff, free_syms)
+            if sols is not None:
+                pods.append(
+                    {
+                        "title": "Roots / Solutions",
+                        "math_json": sympy_to_mathjson(sols),
+                        "latex": sp.latex(sols),
+                        "text": str(sols),
+                    }
+                )
+        elif counterexample is None:
+            suggested_lean_step = f"have h_ineq : {lhs_s} {_op_lean(op)} {rhs_s} := by omega"
 
         if counterexample is not None:
             ce_str = ", ".join(f"{k}={v}" for k, v in counterexample["assignment"].items())
-            pods.append({
-                "title": "Counterexample Found",
-                "latex": rf"\text{{Fails at }} {ce_str}\; (\text{{LHS}}={counterexample['lhs']}, \text{{RHS}}={counterexample['rhs']})",
-                "text": f"Fails at {ce_str} (LHS={counterexample['lhs']}, RHS={counterexample['rhs']})",
-            })
+            pods.append(
+                {
+                    "title": f"4VL Witness ({'Refuted (F)' if val4 == 'F' else 'Overdetermined (B)'})",
+                    "math_json": ["NotEqual", counterexample["lhs"], counterexample["rhs"]]
+                    if op in ("=", "==")
+                    else [_rel_head(op), counterexample["lhs"], counterexample["rhs"]],
+                    "latex": rf"\mathrm{{Fails\ at\ }} {ce_str}\; (\mathrm{{LHS}}={counterexample['lhs']}, \mathrm{{RHS}}={counterexample['rhs']})",
+                    "text": f"Fails at {ce_str} (LHS={counterexample['lhs']}, RHS={counterexample['rhs']})",
+                }
+            )
 
-        # Plot LHS and RHS over x (substituting slider params)
         x_sym = _ALLOWED_LOCALS["x"]
-        if x_sym in free_syms or len(free_syms) <= 1:
-            plot_var = x_sym if x_sym in free_syms else (free_syms[0] if free_syms else x_sym)
-            plot_series.append(_sample_curve("LHS", lhs.subs(param_map), plot_var, x_min, x_max, samples, "#38bdf8"))
-            plot_series.append(_sample_curve("RHS", rhs.subs(param_map), plot_var, x_min, x_max, samples, "#f472b6"))
+        plot_var = x_sym if x_sym in free_syms else (free_syms[0] if free_syms else x_sym)
+        plot_series.append(_sample_curve("LHS", lhs, lhs_mj, param_map, plot_var, x_min, x_max, samples, "#38bdf8"))
+        plot_series.append(_sample_curve("RHS", rhs, rhs_mj, param_map, plot_var, x_min, x_max, samples, "#f472b6"))
     else:
         expr = _safe_parse(raw)
+        expr_mj = sympy_to_mathjson(expr)
         simp = sp.simplify(expr)
         expd = sp.expand(expr)
         fact = sp.factor(expd)
         free_syms = sorted(list(expr.free_symbols), key=lambda s: s.name)
 
-        pods.append({"title": "Input", "latex": sp.latex(expr), "text": str(expr)})
+        pods.append({"title": "Input", "math_json": expr_mj, "latex": sp.latex(expr), "text": str(expr)})
         if simp != expr:
-            pods.append({"title": "Simplified", "latex": sp.latex(simp), "text": str(simp)})
+            pods.append(
+                {
+                    "title": "Simplified",
+                    "math_json": sympy_to_mathjson(simp),
+                    "latex": sp.latex(simp),
+                    "text": str(simp),
+                }
+            )
         if expd != expr and expd != simp:
-            pods.append({"title": "Expanded", "latex": sp.latex(expd), "text": str(expd)})
+            pods.append(
+                {"title": "Expanded", "math_json": sympy_to_mathjson(expd), "latex": sp.latex(expd), "text": str(expd)}
+            )
         if fact != expr and fact != expd:
-            pods.append({"title": "Factored", "latex": sp.latex(fact), "text": str(fact)})
+            pods.append(
+                {"title": "Factored", "math_json": sympy_to_mathjson(fact), "latex": sp.latex(fact), "text": str(fact)}
+            )
             suggested_lean_step = f"{expr} = {fact}"
         elif expd != expr:
             suggested_lean_step = f"{expr} = {expd}"
@@ -182,26 +257,55 @@ def evaluate_algebra_repl(
             primary = _ALLOWED_LOCALS["x"] if _ALLOWED_LOCALS["x"] in free_syms else free_syms[0]
             deriv = sp.diff(expr, primary)
             if deriv != 0:
-                pods.append({"title": f"d/d{primary.name}", "latex": sp.latex(deriv), "text": str(deriv)})
+                pods.append(
+                    {
+                        "title": f"d/d{primary.name}",
+                        "math_json": sympy_to_mathjson(deriv),
+                        "latex": sp.latex(deriv),
+                        "text": str(deriv),
+                    }
+                )
             sols = _safe_solve(expr, [primary])
             if sols is not None:
-                pods.append({"title": f"Roots ({primary.name})", "latex": sp.latex(sols), "text": str(sols)})
-            plot_series.append(_sample_curve(raw, expr.subs(param_map), primary, x_min, x_max, samples, "#38bdf8"))
+                pods.append(
+                    {
+                        "title": f"Roots ({primary.name})",
+                        "math_json": sympy_to_mathjson(sols),
+                        "latex": sp.latex(sols),
+                        "text": str(sols),
+                    }
+                )
+            plot_series.append(_sample_curve(raw, expr, expr_mj, param_map, primary, x_min, x_max, samples, "#38bdf8"))
         else:
-            val = float(expr.evalf()) if expr.is_real else str(expr.evalf())
-            pods.append({"title": "Numeric Value", "latex": str(val), "text": str(val)})
+            pods.append(
+                {
+                    "title": "Exact Value",
+                    "math_json": sympy_to_mathjson(simp),
+                    "latex": sp.latex(simp),
+                    "text": str(simp),
+                }
+            )
 
-    slider_vars = [
-        s.name for s in sorted(list(_safe_parse(lhs_s).free_symbols | (_safe_parse(rhs_s).free_symbols if rhs_s else set())), key=lambda z: z.name)
-        if s.name not in ("x", "y")
-    ]
+    all_syms = sorted(
+        list(_safe_parse(lhs_s).free_symbols | (_safe_parse(rhs_s).free_symbols if rhs_s else set())),
+        key=lambda z: z.name,
+    )
+    primary_var_name = "x" if any(s.name == "x" for s in all_syms) else (all_syms[0].name if all_syms else "x")
+    slider_vars = [s.name for s in all_syms if s.name not in (primary_var_name, "y")]
+
     return {
         "expression": raw,
+        "math_json": expr_to_mathjson(raw),
+        "val4": val4,
+        "w_pos": w_pos,
+        "w_neg": w_neg,
         "pods": pods,
         "counterexample": counterexample,
         "suggested_lean_step": suggested_lean_step,
+        "primary_var": primary_var_name,
         "slider_vars": slider_vars[:4],
         "plot": {
+            "primary_var": primary_var_name,
             "x_min": x_min,
             "x_max": x_max,
             "series": plot_series,
@@ -229,52 +333,76 @@ def _safe_solve(expr: sp.Expr, syms: list[sp.Symbol]) -> Any:
     return None
 
 
-def _find_counterexample(
+def _fmt_num(f: Fraction) -> int | float:
+    return int(f) if f.denominator == 1 else round(float(f), 6)
+
+
+def _probe_relation_exact(
+    rel_mj: MathJson,
     op: str,
     lhs: sp.Expr,
     rhs: sp.Expr,
     free_syms: list[sp.Symbol],
-) -> dict[str, Any] | None:
-    """Fast bounded integer/half-integer counterexample search (up to 3 variables)."""
+) -> tuple[str, dict[str, str] | None, dict[str, str] | None, dict[str, Any] | None]:
+    """Exact rational Belnap A4 sweep over integer + half-integer grid (zero IEEE-754 rounding)."""
     if not free_syms or len(free_syms) > 3:
-        return None
-    grid = (0, 1, -1, 2, -2, 3, -3, 4, 5, 8, -5)
-    try:
-        fn_l = sp.lambdify(free_syms, lhs, modules=["math"])
-        fn_r = sp.lambdify(free_syms, rhs, modules=["math"])
-    except Exception:
-        return None
-
-    import itertools
+        return "N", None, None, None
+    grid = (
+        Fraction(0),
+        Fraction(1),
+        Fraction(-1),
+        Fraction(2),
+        Fraction(-2),
+        Fraction(3),
+        Fraction(-3),
+        Fraction(1, 2),
+        Fraction(-1, 2),
+        Fraction(5),
+    )
+    lhs_mj = sympy_to_mathjson(lhs)
+    rhs_mj = sympy_to_mathjson(rhs)
+    w_pos: dict[str, str] | None = None
+    w_neg: dict[str, str] | None = None
+    ce_payload: dict[str, Any] | None = None
 
     for vals in itertools.product(grid, repeat=len(free_syms)):
+        env: dict[str, Fraction | bool] = {s.name: v for s, v in zip(free_syms, vals)}
         try:
-            lv = float(fn_l(*vals))
-            rv = float(fn_r(*vals))
-            if not (math.isfinite(lv) and math.isfinite(rv)):
-                continue
-        except Exception:
+            holds = eval_mathjson_exact(rel_mj, env)
+            lv = eval_mathjson_exact(lhs_mj, env)
+            rv = eval_mathjson_exact(rhs_mj, env)
+        except UndecidableTermError:
             continue
-        holds = (
-            abs(lv - rv) <= 1e-9 if op in ("=", "==")
-            else (lv <= rv + 1e-9 if op == "<="
-            else (lv >= rv - 1e-9 if op == ">="
-            else (lv < rv - 1e-9 if op == "<"
-            else (lv > rv + 1e-9 if op == ">"
-            else abs(lv - rv) > 1e-9))))
-        )
-        if not holds:
-            return {
-                "assignment": {s.name: v for s, v in zip(free_syms, vals)},
-                "lhs": round(lv, 6),
-                "rhs": round(rv, 6),
+        if not isinstance(holds, bool) or isinstance(lv, bool) or isinstance(rv, bool):
+            continue
+        witness_s = {
+            s.name: (str(int(v)) if v.denominator == 1 else f"{v.numerator}/{v.denominator}")
+            for s, v in zip(free_syms, vals)
+        }
+        if holds and w_pos is None:
+            w_pos = witness_s
+        elif (not holds) and w_neg is None:
+            w_neg = witness_s
+            ce_payload = {
+                "assignment": {s.name: _fmt_num(v) for s, v in zip(free_syms, vals)},
+                "lhs": _fmt_num(lv),
+                "rhs": _fmt_num(rv),
             }
-    return None
+        if w_pos is not None and w_neg is not None:
+            break
+
+    if w_neg is not None and w_pos is None:
+        return "F", w_pos, w_neg, ce_payload
+    if w_neg is not None and w_pos is not None:
+        return "B", w_pos, w_neg, ce_payload
+    return "N", w_pos, w_neg, None
 
 
 def _sample_curve(
     label: str,
-    expr: sp.Expr,
+    raw_expr: sp.Expr,
+    expr_mj: MathJson,
+    param_map: Mapping[sp.Symbol, float],
     var: sp.Symbol,
     x_min: float,
     x_max: float,
@@ -283,13 +411,13 @@ def _sample_curve(
 ) -> dict[str, Any]:
     points: list[list[float] | None] = []
     n = max(32, min(600, int(samples)))
+    expr = raw_expr.subs(param_map)
     if len(expr.free_symbols - {var}) > 0:
-        # Substitute 1.0 for any unassigned extra parameter so the curve still renders immediately
         expr = expr.subs({s: 1.0 for s in (expr.free_symbols - {var})})
     try:
         fn = sp.lambdify(var, expr, modules=["math"])
     except Exception:
-        return {"label": label, "color": color, "points": []}
+        return {"label": label, "color": color, "math_json": expr_mj, "points": []}
     step = (x_max - x_min) / max(1, n - 1)
     for i in range(n):
         xv = x_min + i * step
@@ -301,4 +429,9 @@ def _sample_curve(
                 points.append(None)
         except Exception:
             points.append(None)
-    return {"label": label, "color": color, "points": points}
+    return {
+        "label": label,
+        "color": color,
+        "math_json": expr_mj,
+        "points": points,
+    }

@@ -1,9 +1,10 @@
-"""FastAPI web server for MathWars (API + MCP + static Flutter Web WASM frontend)."""
+"""FastAPI stateless server for MathWars (REST API + stateless `/mcp` + Flutter Web WASM bundle)."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import mimetypes
 import re
 import time
 import uuid
@@ -22,36 +23,70 @@ from .fitch import (
     FitchScope,
     compute_proof_metrics,
     fitch_to_lean,
-    lean_expr_to_latex,
     lean_to_fitch,
 )
 from .gemini_service import GeminiService
 from .lean_kernel import LeanKernelVerifier
-from .mcp_server import build_mcp_server
+from .mathjson import expr_to_mathjson
+from .mcp_server import build_mcp_server, execute_dag_step
+from .mcts import run_mcts_search
+from .sheet import (
+    Sheet,
+    fitch_scope_to_sheet,
+    lean_to_sheet,
+    mark_sheet_kernel_verified,
+    parse_homoiconic_fitch,
+    sheet_to_fitch_scope,
+    sheet_to_lean,
+)
 from .store import MathWarsStore
+
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("text/javascript", ".mjs")
 
 # --- Request models ---
 
-class VerifyRequest(BaseModel):
-    kata_id: str
+
+class DagStepRequest(BaseModel):
+    sequent_id: str
+    parent_state_id: str | None = None
+    op: str | list[Any]
+    verify_kernel: bool = False
+
+
+class DagMctsRequest(BaseModel):
+    sequent_id: str
+    root_state_id: str | None = None
+    rollouts: int = 2
+
+
+class SheetSyncRequest(BaseModel):
+    theorem_name: str = ""
+    theorem_signature: str = ""
     lean_body: str | None = None
+    homoiconic_fitch: str | None = None
+    sheet: dict[str, Any] | None = None
+    fitch_tree: dict[str, Any] | None = None
+
+
+class VerifyRequest(BaseModel):
+    sequent_id: str
+    state_id: str | None = None
+    lean_body: str | None = None
+    sheet: dict[str, Any] | None = None
     fitch_tree: dict[str, Any] | None = None
     allow_sorry: bool = True
 
 
 class SubmitRequest(BaseModel):
-    kata_id: str
+    sequent_id: str
+    state_id: str | None = None
     lean_body: str | None = None
+    sheet: dict[str, Any] | None = None
     fitch_tree: dict[str, Any] | None = None
     author_label: str = ""
     commentary: str = ""
     channel: str = "web"
-
-
-class FitchSyncRequest(BaseModel):
-    theorem_signature: str = ""
-    lean_body: str | None = None
-    fitch_tree: dict[str, Any] | None = None
 
 
 class AlgebraRequest(BaseModel):
@@ -63,7 +98,7 @@ class AlgebraRequest(BaseModel):
 
 
 class CompileStepRequest(BaseModel):
-    kata_id: str
+    sequent_id: str
     current_lean_body: str = ""
     step_request: str
     kernel_error: str = ""
@@ -72,20 +107,18 @@ class CompileStepRequest(BaseModel):
 
 
 class AnnotateRequest(BaseModel):
-    kata_id: str
+    sequent_id: str
     lean_body: str
 
 
-class GenerateKataRequest(BaseModel):
+class GenerateSequentRequest(BaseModel):
     topic_prompt: str
 
 
 class VoteRequest(BaseModel):
-    axis: str  # "best_practice" | "clever"
+    axis: str  # "clear" | "clever"
     value: float = 1.0
 
-
-# --- Signed anonymous guest session cookie (zero login wall for judges!) ---
 
 _COOKIE_NAME = "mathwars_sid"
 
@@ -141,10 +174,9 @@ def create_app(
     mw_gemini = gemini or GeminiService(cfg)
     limiter = _RateLimiter(cfg.max_requests_per_min)
 
-    # Seed reference multi-style solutions cleanly on fresh storage
     mw_store.seed_curated_solutions(mw_gemini.embed_proof_style)
 
-    app = FastAPI(title="MathWars API", version="0.1.0")
+    app = FastAPI(title="MathWars API", version="0.2.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -154,7 +186,6 @@ def create_app(
     )
 
     def get_or_issue_solver_id(request: Request, response: Response) -> str:
-        # Allow explicit header for MCP/agent HTTP clients or signed cookie for browsers
         hdr = (request.headers.get("X-MathWars-Solver") or "").strip()
         if hdr and re.match(r"^[A-Za-z0-9_.-]{3,64}$", hdr):
             return hdr
@@ -174,17 +205,27 @@ def create_app(
 
     def resolve_proof_inputs(
         *,
+        theorem_name: str,
         theorem_signature: str,
         lean_body: str | None,
+        sheet_dict: dict[str, Any] | None,
         fitch_tree_dict: dict[str, Any] | None,
-    ) -> tuple[str, FitchScope, dict[int, str]]:
+    ) -> tuple[str, Sheet, FitchScope, dict[int, str]]:
+        if sheet_dict is not None:
+            sheet = Sheet.from_dict(sheet_dict)
+            compiled = sheet_to_lean(sheet)
+            scope = sheet_to_fitch_scope(sheet)
+            return compiled.tactic_body, sheet, scope, compiled.line_to_fitch_id
         if fitch_tree_dict is not None:
-            tree = FitchScope.from_dict(fitch_tree_dict)
-            compiled = fitch_to_lean(tree)
-            return compiled.tactic_body, tree, compiled.line_to_fitch_id
+            scope = FitchScope.from_dict(fitch_tree_dict)
+            sheet = fitch_scope_to_sheet(scope, theorem_name=theorem_name, theorem_signature=theorem_signature)
+            compiled = fitch_to_lean(scope)
+            return compiled.tactic_body, sheet, scope, compiled.line_to_fitch_id
         body = lean_body or ""
-        tree = lean_to_fitch(body, theorem_signature=theorem_signature)
-        return body, tree, {}
+        sheet = lean_to_sheet(body, theorem_name=theorem_name, theorem_signature=theorem_signature)
+        scope = sheet_to_fitch_scope(sheet)
+        compiled = sheet_to_lean(sheet)
+        return body, sheet, scope, compiled.line_to_fitch_id
 
     # --- Health & Status ---
 
@@ -193,6 +234,7 @@ def create_app(
         return {
             "ok": True,
             "service": "mathwars",
+            "ast_format": "MathJSON + lean-beam ProofState",
             "gemini_configured": mw_gemini.configured,
             "models": {
                 "interactive": cfg.model_interactive,
@@ -204,41 +246,117 @@ def create_app(
             "storage": cfg.storage_backend,
         }
 
-    # --- Katas ---
+    # --- Sequents ---
 
-    @app.get("/api/katas")
-    def list_katas(request: Request, response: Response) -> dict[str, Any]:
+    @app.get("/api/sequents")
+    def list_sequents(request: Request, response: Response) -> dict[str, Any]:
         sid = get_or_issue_solver_id(request, response)
-        return {"solver_id": sid, "katas": mw_store.list_katas(solver_id=sid)}
+        return {"solver_id": sid, "sequents": mw_store.list_sequents(solver_id=sid)}
 
-    @app.get("/api/katas/{kata_id}")
-    def get_kata(kata_id: str, request: Request, response: Response) -> dict[str, Any]:
+    @app.get("/api/sequents/{sequent_id}")
+    def get_sequent(sequent_id: str, request: Request, response: Response) -> dict[str, Any]:
         sid = get_or_issue_solver_id(request, response)
-        kata = mw_store.get_kata(kata_id, solver_id=sid)
-        if kata is None:
-            raise HTTPException(status_code=404, detail=f"Unknown kata {kata_id!r}")
-        return kata
+        seq = mw_store.get_sequent(sequent_id, solver_id=sid)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {sequent_id!r}")
+        return seq
 
-    # --- Bidirectional Fitch <-> Lean Sync ---
+    # --- Content-Addressed Proof-DAG Reducer & Online PUCT MCTS ---
 
-    @app.post("/api/fitch/sync")
-    def fitch_sync(req: FitchSyncRequest) -> dict[str, Any]:
-        if req.fitch_tree is not None:
-            tree = FitchScope.from_dict(req.fitch_tree)
-            compiled = fitch_to_lean(tree)
-            return {
-                "lean_body": compiled.tactic_body,
-                "line_to_fitch_id": compiled.line_to_fitch_id,
-                "fitch_tree": tree.to_dict(),
-            }
-        tree = lean_to_fitch(req.lean_body or "", theorem_signature=req.theorem_signature)
+    @app.get("/api/sequents/{sequent_id}/dag")
+    def get_sequent_dag(sequent_id: str) -> dict[str, Any]:
+        seq = mw_store.get_sequent(sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {sequent_id!r}")
+        root = mw_store.ensure_root_proof_node(seq)
+        nodes = mw_store.list_proof_nodes(sequent_id)
         return {
-            "lean_body": req.lean_body or "",
-            "fitch_tree": tree.to_dict(),
-            "latex_preview": lean_expr_to_latex(req.theorem_signature),
+            "sequent_id": sequent_id,
+            "root_state_id": root["state_id"],
+            "nodes": nodes,
         }
 
-    # --- Applied Algebra & Exploration REPL ---
+    @app.get("/api/dag/{state_id}")
+    def get_dag_node(state_id: str) -> dict[str, Any]:
+        node = mw_store.get_proof_node(state_id)
+        if node is None:
+            raise HTTPException(status_code=404, detail=f"Unknown state_id {state_id!r}")
+        return node
+
+    @app.post("/api/dag/step")
+    def dag_step(req: DagStepRequest, request: Request, response: Response) -> dict[str, Any]:
+        get_or_issue_solver_id(request, response)
+        seq = mw_store.get_sequent(req.sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
+        try:
+            node = execute_dag_step(
+                store=mw_store,
+                verifier=mw_verifier,
+                sequent=seq,
+                parent_state_id=req.parent_state_id,
+                raw_op=req.op,
+                verify_kernel=req.verify_kernel,
+            )
+            return {
+                "node": node,
+                "nodes": mw_store.list_proof_nodes(req.sequent_id),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/dag/mcts")
+    def dag_mcts(req: DagMctsRequest, request: Request, response: Response) -> dict[str, Any]:
+        sid = get_or_issue_solver_id(request, response)
+        limiter.check(f"mcts:{sid}")
+        seq = mw_store.get_sequent(req.sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
+        rid = req.root_state_id or seq["root_state_id"]
+        return run_mcts_search(
+            sequent=seq,
+            root_state_id=rid,
+            store=mw_store,
+            verifier=mw_verifier,
+            gemini=mw_gemini,
+            rollouts=req.rollouts,
+        )
+
+    # --- Homoiconic Sheet <-> Fitch Text <-> Lean 4 Sync ---
+
+    @app.post("/api/sheet/sync")
+    def sheet_sync(req: SheetSyncRequest) -> dict[str, Any]:
+        if req.sheet is not None:
+            sheet = Sheet.from_dict(req.sheet)
+        elif req.homoiconic_fitch is not None:
+            sheet = parse_homoiconic_fitch(
+                req.homoiconic_fitch,
+                theorem_name=req.theorem_name,
+                theorem_signature=req.theorem_signature,
+            )
+        elif req.fitch_tree is not None:
+            scope = FitchScope.from_dict(req.fitch_tree)
+            sheet = fitch_scope_to_sheet(
+                scope,
+                theorem_name=req.theorem_name,
+                theorem_signature=req.theorem_signature,
+            )
+        else:
+            sheet = lean_to_sheet(
+                req.lean_body or "",
+                theorem_name=req.theorem_name,
+                theorem_signature=req.theorem_signature,
+            )
+        compiled = sheet_to_lean(sheet)
+        scope = sheet_to_fitch_scope(sheet)
+        return {
+            "lean_body": compiled.tactic_body,
+            "line_to_fitch_id": compiled.line_to_fitch_id,
+            "sheet": sheet.to_dict(),
+            "fitch_tree": scope.to_dict(),
+        }
+
+    # --- Explanaria + SymPy Algebra Engine ---
 
     @app.post("/api/algebra/eval")
     def algebra_eval(req: AlgebraRequest) -> dict[str, Any]:
@@ -258,73 +376,106 @@ def create_app(
     @app.post("/api/proof/verify")
     def proof_verify(req: VerifyRequest, request: Request, response: Response) -> dict[str, Any]:
         get_or_issue_solver_id(request, response)
-        kata = mw_store.get_kata(req.kata_id)
-        if kata is None:
-            raise HTTPException(status_code=404, detail=f"Unknown kata {req.kata_id!r}")
-        body, tree, line_map = resolve_proof_inputs(
-            theorem_signature=kata["theorem_signature"],
+        seq = mw_store.get_sequent(req.sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
+        body, sheet, scope, line_map = resolve_proof_inputs(
+            theorem_name=seq["theorem_name"],
+            theorem_signature=seq["theorem_signature"],
             lean_body=req.lean_body,
+            sheet_dict=req.sheet,
             fitch_tree_dict=req.fitch_tree,
         )
         ver = mw_verifier.verify(
-            theorem_name=kata["theorem_name"],
-            theorem_signature=kata["theorem_signature"],
+            theorem_name=seq["theorem_name"],
+            theorem_signature=seq["theorem_signature"],
             tactic_body=body,
             line_to_fitch_id=line_map,
             allow_sorry=req.allow_sorry,
         )
+        err_ids = {d.fitch_line_id for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
+        full_ver = ver.verified
+        if not full_ver and ver.kernel_available and req.allow_sorry:
+            strict = mw_verifier.verify(
+                theorem_name=seq["theorem_name"],
+                theorem_signature=seq["theorem_signature"],
+                tactic_body=body,
+                line_to_fitch_id=line_map,
+                allow_sorry=False,
+            )
+            if strict.verified:
+                ver = strict
+                full_ver = True
+        mark_sheet_kernel_verified(sheet, error_fitch_ids=err_ids, full_verified=full_ver)
+        if req.state_id:
+            existing_node = mw_store.get_proof_node(req.state_id)
+            if existing_node is not None:
+                mw_store.upsert_proof_node(
+                    {
+                        **existing_node,
+                        "sheet": sheet.to_dict(),
+                        "verification": ver.to_dict(),
+                    }
+                )
         return {
             "lean_body": body,
-            "fitch_tree": tree.to_dict(),
+            "sheet": sheet.to_dict(),
+            "fitch_tree": scope.to_dict(),
             "verification": ver.to_dict(),
         }
 
     @app.post("/api/proof/submit")
     def proof_submit(req: SubmitRequest, request: Request, response: Response) -> dict[str, Any]:
         sid = get_or_issue_solver_id(request, response)
-        kata = mw_store.get_kata(req.kata_id)
-        if kata is None:
-            raise HTTPException(status_code=404, detail=f"Unknown kata {req.kata_id!r}")
-        body, tree, line_map = resolve_proof_inputs(
-            theorem_signature=kata["theorem_signature"],
+        seq = mw_store.get_sequent(req.sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
+        body, sheet, scope, line_map = resolve_proof_inputs(
+            theorem_name=seq["theorem_name"],
+            theorem_signature=seq["theorem_signature"],
             lean_body=req.lean_body,
+            sheet_dict=req.sheet,
             fitch_tree_dict=req.fitch_tree,
         )
         ver = mw_verifier.verify(
-            theorem_name=kata["theorem_name"],
-            theorem_signature=kata["theorem_signature"],
+            theorem_name=seq["theorem_name"],
+            theorem_signature=seq["theorem_signature"],
             tactic_body=body,
             line_to_fitch_id=line_map,
             allow_sorry=False,
         )
+        err_ids = {d.fitch_line_id for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
+        mark_sheet_kernel_verified(sheet, error_fitch_ids=err_ids, full_verified=ver.verified)
         if not ver.verified:
             return {
                 "accepted": False,
                 "lean_body": body,
-                "fitch_tree": tree.to_dict(),
+                "sheet": sheet.to_dict(),
+                "fitch_tree": scope.to_dict(),
                 "verification": ver.to_dict(),
             }
 
-        metrics = compute_proof_metrics(body, tree, list(ver.axioms))
+        metrics = compute_proof_metrics(body, scope, list(ver.axioms))
         rubric = mw_gemini.score_proof_rubric(
-            theorem_signature=kata["theorem_signature"],
+            theorem_signature=seq["theorem_signature"],
             lean_body=body,
             commentary=req.commentary,
         )
         emb, emb_src = mw_gemini.embed_proof_style(
             lean_body=body,
-            fitch_summary=tree.title,
+            fitch_summary=scope.title,
             commentary=req.commentary,
             rubric=rubric,
             channel=req.channel,
         )
         sol = mw_store.record_verified_submission(
-            kata_id=req.kata_id,
-            theorem_signature=kata["theorem_signature"],
+            sequent_id=req.sequent_id,
+            theorem_signature=seq["theorem_signature"],
             solver_id=sid,
             author_label=req.author_label,
             lean_body=body,
-            fitch_tree=tree.to_dict(),
+            sheet_dict=sheet.to_dict(),
+            fitch_tree=scope.to_dict(),
             metrics=metrics,
             embedding=emb,
             embedding_source=emb_src,
@@ -337,17 +488,18 @@ def create_app(
             "solution_id": sol["id"],
             "solver_count": sol["solver_count"],
             "lean_body": body,
-            "fitch_tree": tree.to_dict(),
+            "sheet": sheet.to_dict(),
+            "fitch_tree": scope.to_dict(),
             "metrics": metrics,
             "rubric": rubric,
             "verification": ver.to_dict(),
         }
 
-    # --- Post-Solve Solutions Gallery (RACE + RM3 + MMR) & Dual-Axis Voting ---
+    # --- Post-Solve Solutions (RACE + RM3 + MMR, Clear vs Clever) ---
 
-    @app.get("/api/katas/{kata_id}/solutions")
+    @app.get("/api/sequents/{sequent_id}/solutions")
     def get_solutions(
-        kata_id: str,
+        sequent_id: str,
         request: Request,
         response: Response,
         axis: str = "balanced",
@@ -355,7 +507,7 @@ def create_app(
     ) -> dict[str, Any]:
         sid = get_or_issue_solver_id(request, response)
         return mw_store.get_ranked_gallery(
-            kata_id=kata_id,
+            sequent_id=sequent_id,
             viewer_id=sid,
             axis=axis,
             mmr_lambda=mmr_lambda,
@@ -385,29 +537,23 @@ def create_app(
     def ai_compile_step(req: CompileStepRequest, request: Request, response: Response) -> dict[str, Any]:
         sid = get_or_issue_solver_id(request, response)
         limiter.check(f"ai:{sid}")
-        kata = mw_store.get_kata(req.kata_id)
-        if kata is None:
-            raise HTTPException(status_code=404, detail=f"Unknown kata {req.kata_id!r}")
+        seq = mw_store.get_sequent(req.sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
         try:
             compiled = mw_gemini.compile_fitch_step(
-                theorem_signature=kata["theorem_signature"],
+                theorem_signature=seq["theorem_signature"],
                 current_lean_body=req.current_lean_body,
                 step_request=req.step_request,
                 kernel_error=req.kernel_error,
                 previous_interaction_id=req.previous_interaction_id,
                 deep=req.deep,
             )
-            # Zero-trust: immediately probe the candidate Lean tactic against our real Lean kernel!
-            candidate_body = (
-                (req.current_lean_body.rstrip() + "\n  " + compiled["lean_tactic"]).strip()
-                if req.current_lean_body.strip()
-                else ("  " + compiled["lean_tactic"])
-            )
-            ver = mw_verifier.verify(
-                theorem_name=kata["theorem_name"],
-                theorem_signature=kata["theorem_signature"],
-                tactic_body=candidate_body,
-                allow_sorry=True,
+            ver = mw_verifier.beam_branch_probe(
+                theorem_name=seq["theorem_name"],
+                theorem_signature=seq["theorem_signature"],
+                prefix_tactic_body=req.current_lean_body,
+                candidate_tactic=compiled["lean_tactic"],
             )
             compiled["kernel_probe"] = ver.to_dict()
             return compiled
@@ -418,24 +564,24 @@ def create_app(
     def ai_annotate_proof(req: AnnotateRequest, request: Request, response: Response) -> dict[str, Any]:
         sid = get_or_issue_solver_id(request, response)
         limiter.check(f"ai:{sid}")
-        kata = mw_store.get_kata(req.kata_id)
-        if kata is None:
-            raise HTTPException(status_code=404, detail=f"Unknown kata {req.kata_id!r}")
+        seq = mw_store.get_sequent(req.sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
         try:
             return mw_gemini.annotate_proof(
-                theorem_signature=kata["theorem_signature"],
+                theorem_signature=seq["theorem_signature"],
                 lean_body=req.lean_body,
             )
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 
-    @app.post("/api/ai/generate-kata")
-    def ai_generate_kata(req: GenerateKataRequest, request: Request, response: Response) -> dict[str, Any]:
-        """Kata Studio: Gemini drafts a formal Kata -> Lean 4 kernel verifies it before publishing!"""
+    @app.post("/api/ai/generate-sequent")
+    def ai_generate_sequent(req: GenerateSequentRequest, request: Request, response: Response) -> dict[str, Any]:
+        """Sequent Studio: Gemini drafts a formal Sequent -> Lean 4 kernel verifies before publishing."""
         sid = get_or_issue_solver_id(request, response)
         limiter.check(f"ai:{sid}")
         try:
-            draft = mw_gemini.generate_kata(topic_prompt=req.topic_prompt)
+            draft = mw_gemini.generate_sequent(topic_prompt=req.topic_prompt)
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 
@@ -445,34 +591,43 @@ def create_app(
             tactic_body=draft["reference_solution"],
             allow_sorry=False,
         )
-        published_kata = None
+        published_sequent = None
         if ver.verified:
-            kata_id = f"custom_{uuid.uuid4().hex[:8]}"
-            fitch_starter = lean_to_fitch("  -- prove or disprove here", theorem_signature=draft["theorem_signature"])
+            seq_id = f"custom_{uuid.uuid4().hex[:8]}"
+            fitch_starter = lean_to_fitch("  -- derive sequent", theorem_signature=draft["theorem_signature"])
+            sheet_starter = lean_to_sheet(
+                "  -- derive sequent",
+                theorem_name=draft["theorem_name"],
+                theorem_signature=draft["theorem_signature"],
+            )
             canonical = f"theorem {draft['theorem_name']} {draft['theorem_signature']}"
-            published_kata = mw_store.save_kata({
-                "id": kata_id,
-                "world": draft["world"],
-                "kyu": draft["kyu"],
-                "title": draft["title"],
-                "polarity": draft["polarity"],
-                "prompt": draft["prompt"],
-                "theorem_name": draft["theorem_name"],
-                "theorem_signature": draft["theorem_signature"],
-                "challenge_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16],
-                "repl_expression": draft.get("repl_expression", ""),
-                "hints": [],
-                "starter_lean": "  -- write your proof here",
-                "starter_fitch": fitch_starter.to_dict(),
-                "solved": False,
-            })
+            published_sequent = mw_store.save_sequent(
+                {
+                    "id": seq_id,
+                    "theory": draft["theory"],
+                    "tier": draft["tier"],
+                    "title": draft["title"],
+                    "polarity": draft["polarity"],
+                    "prompt": draft["prompt"],
+                    "theorem_name": draft["theorem_name"],
+                    "theorem_signature": draft["theorem_signature"],
+                    "signature_math_json": expr_to_mathjson(draft["theorem_signature"]),
+                    "challenge_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16],
+                    "repl_expression": draft.get("repl_expression", ""),
+                    "hints": [],
+                    "starter_lean": "  -- write derivation here",
+                    "starter_fitch": fitch_starter.to_dict(),
+                    "starter_sheet": sheet_starter.to_dict(),
+                    "solved": False,
+                }
+            )
         return {
             "draft": draft,
             "verification": ver.to_dict(),
-            "published_kata": published_kata,
+            "published_sequent": published_sequent,
         }
 
-    # --- Mount Agent-Native MCP Server (Streamable HTTP at /mcp) ---
+    # --- Mount Stateless Agent-Native MCP Server (Streamable HTTP at /mcp) ---
     try:
         mcp = build_mcp_server(store=mw_store, verifier=mw_verifier, gemini=mw_gemini)
         app.mount("/mcp", mcp.streamable_http_app(streamable_http_path="/", stateless_http=True))
@@ -482,6 +637,7 @@ def create_app(
     # --- Serve compiled Flutter Web (--wasm) static bundle if present ---
     dist_dir = cfg.frontend_dist_dir
     if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
+
         @app.get("/")
         def serve_index() -> FileResponse:
             return FileResponse(dist_dir / "index.html")

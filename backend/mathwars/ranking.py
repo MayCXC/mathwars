@@ -61,7 +61,7 @@ class SimHashLSH:
         # Shape: (rows, bits, dim)
         planes = rng.standard_normal((self.rows, self.bits, self.dim))
         self._planes = planes
-        self._bit_weights = (1 << np.arange(self.bits, dtype=np.int64))
+        self._bit_weights = 1 << np.arange(self.bits, dtype=np.int64)
 
     def hashes(self, vec: Sequence[float] | np.ndarray) -> np.ndarray:
         """Return int64 bucket indices of shape `(rows,)` in `[0, 2^bits)`."""
@@ -146,9 +146,9 @@ def swarm_damping_weight(local_density: float) -> float:
 
 
 class SolutionRatingSketches:
-    """Per-solution dual-axis (Best Practice & Clever) Nadaraya-Watson RACE sketches."""
+    """Per-solution dual-axis (Clear & Clever) Nadaraya-Watson RACE sketches."""
 
-    AXES = ("best_practice", "clever")
+    AXES = ("clear", "clever")
 
     def __init__(self, lsh: SimHashLSH) -> None:
         self.lsh = lsh

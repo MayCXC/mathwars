@@ -164,7 +164,7 @@ def _rule_to_lean_tactic(line: FitchLine) -> str:
     rule = (line.rule or "").strip().lower()
     refs = [r.strip() for r in line.refs if r.strip()]
 
-    if rule in ("omega", "linarith", "ring", "simp", "decide", "rfl", "trivial", "assumption"):
+    if rule in ("omega", "grind", "linarith", "ring", "simp", "decide", "rfl", "trivial", "assumption"):
         return rule
     if rule in ("reit", "reiterate", "exact"):
         return f"exact {refs[0]}" if refs else "assumption"
@@ -235,7 +235,11 @@ def _emit_scope(
             if node.kind == "induction_zero":
                 var = (node.split_expr or "n").strip()
                 succ_node: FitchScope | None = None
-                if i + 1 < len(items) and isinstance(items[i + 1], FitchScope) and items[i + 1].kind == "induction_succ":
+                if (
+                    i + 1 < len(items)
+                    and isinstance(items[i + 1], FitchScope)
+                    and items[i + 1].kind == "induction_succ"
+                ):
                     succ_node = items[i + 1]
                     i += 1
                 out_lines.append(f"{pad}induction {var} with")
@@ -368,9 +372,65 @@ def _extract_premises_from_signature(signature: str) -> tuple[list[FitchLine], s
     return premises, goal_str
 
 
+def _strip_outer_parens(s: str) -> str:
+    s = s.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        ok = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    ok = False
+                    break
+        if ok:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _peel_intro_hypothesis(goal_str: str, fallback_name: str) -> tuple[str, str]:
+    """Peel one `intro` binder off `A → B`, `¬A` (`A → False`), or `∀ x, Body`."""
+    g = _strip_outer_parens(goal_str)
+    if not g:
+        return fallback_name, ""
+    # Top-level `→` or `->`
+    depth = 0
+    for idx, ch in enumerate(g):
+        if ch in "([{⟨":
+            depth += 1
+        elif ch in ")]}⟩":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch == "→":
+                return _strip_outer_parens(g[:idx]), _strip_outer_parens(g[idx + 1 :])
+            if g.startswith("->", idx):
+                return _strip_outer_parens(g[:idx]), _strip_outer_parens(g[idx + 2 :])
+    # Definitional `¬A` === `A → False`
+    if g.startswith("¬"):
+        inner = _strip_outer_parens(g[1:])
+        return inner, "False"
+    if g.startswith("∀") and "," in g:
+        head_part, rest = g[1:].split(",", 1)
+        head_s = head_part.strip()
+        if ":" in head_s:
+            vars_s, typ_s = head_s.split(":", 1)
+            vlist = [v for v in vars_s.split() if v]
+            if len(vlist) > 1:
+                rem_vars = " ".join(vlist[1:])
+                return f"{fallback_name} : {typ_s.strip()}", f"∀ {rem_vars} : {typ_s.strip()}, {rest.strip()}"
+            return f"{fallback_name} : {typ_s.strip()}", rest.strip()
+        return fallback_name, rest.strip()
+    return fallback_name, g
+
+
 def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScope:
     """Parse any Lean 4 tactic proof back into a visual nested FitchScope tree."""
     premises, goal_str = _extract_premises_from_signature(theorem_signature)
+    active_goal = goal_str
     root = FitchScope(
         id="s_root",
         kind="root",
@@ -449,11 +509,7 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
             while len(scope_stack) > 1 and scope_stack[-1][1].kind in ("induction_zero", "induction_succ", "case"):
                 scope_stack.pop()
             parent = scope_stack[-1][1]
-            skind: ScopeKind = (
-                "induction_zero"
-                if ctor == "zero"
-                else ("induction_succ" if ctor == "succ" else "case")
-            )
+            skind: ScopeKind = "induction_zero" if ctor == "zero" else ("induction_succ" if ctor == "succ" else "case")
             assumps = [
                 FitchLine(id=next_id("a"), label=b, formula=b, rule="Assume", kind="assumption")
                 for b in binders.split()
@@ -479,10 +535,10 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
         m_intro = _INTRO_RE.match(line)
         if m_intro:
             names = [n for n in m_intro.group(1).strip().split() if n]
-            assumps = [
-                FitchLine(id=next_id("a"), label=n, formula=f"assume {n}", rule="Assume", kind="assumption")
-                for n in names
-            ]
+            assumps: list[FitchLine] = []
+            for n in names:
+                hyp_prop, active_goal = _peel_intro_hypothesis(active_goal, n)
+                assumps.append(FitchLine(id=next_id("a"), label=n, formula=hyp_prop, rule="Assume", kind="assumption"))
             sub = FitchScope(
                 id=next_id("s"),
                 kind="subproof",
@@ -518,7 +574,9 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
                 kind="by_contra",
                 title=f"Assume ¬Goal ({cname})",
                 assumptions=[
-                    FitchLine(id=next_id("a"), label=cname, formula=f"{cname} : ¬Goal", rule="Assume", kind="assumption")
+                    FitchLine(
+                        id=next_id("a"), label=cname, formula=f"{cname} : ¬Goal", rule="Assume", kind="assumption"
+                    )
                 ],
                 items=[],
             )
@@ -547,7 +605,9 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
         current_scope.items.append(
             FitchLine(
                 id=next_id("l"),
-                formula=goal_str if line.startswith(("exact ", "omega", "rfl", "decide", "simp", "linarith", "ring")) else line,
+                formula=(active_goal or goal_str)
+                if line.startswith(("exact ", "omega", "grind", "rfl", "decide", "simp", "linarith", "ring"))
+                else line,
                 rule=rule_name,
                 tactic=line,
                 kind="goal" if line == raw_lines[-1].strip() else "step",
@@ -562,14 +622,64 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
 _COMMENT_LINE_RE = re.compile(r"--[^\n]*")
 _BLOCK_COMMENT_RE = re.compile(r"/-.*?-/", re.DOTALL)
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*|[0-9]+|[^\sA-Za-z0-9_']+")
-_LEAN_KEYWORDS = frozenset({
-    "by", "intro", "intros", "have", "show", "exact", "apply", "rw", "simp", "simp_all",
-    "omega", "decide", "rfl", "ring", "linarith", "nlinarith", "calc", "induction",
-    "with", "zero", "succ", "cases", "rcases", "by_cases", "by_contra", "constructor",
-    "left", "right", "refine", "use", "obtain", "contradiction", "trivial", "assumption",
-    "fun", "match", "if", "then", "else", "let", "in", "Nat", "Int", "Rat", "Real",
-    "Prop", "True", "False", "Or", "And", "Not", "Eq", "Classical", "MathWars",
-})
+_LEAN_KEYWORDS = frozenset(
+    {
+        "by",
+        "intro",
+        "intros",
+        "have",
+        "show",
+        "exact",
+        "apply",
+        "rw",
+        "simp",
+        "simp_all",
+        "omega",
+        "decide",
+        "rfl",
+        "ring",
+        "linarith",
+        "nlinarith",
+        "calc",
+        "induction",
+        "with",
+        "zero",
+        "succ",
+        "cases",
+        "rcases",
+        "by_cases",
+        "by_contra",
+        "constructor",
+        "left",
+        "right",
+        "refine",
+        "use",
+        "obtain",
+        "contradiction",
+        "trivial",
+        "assumption",
+        "fun",
+        "match",
+        "if",
+        "then",
+        "else",
+        "let",
+        "in",
+        "Nat",
+        "Int",
+        "Rat",
+        "Real",
+        "Prop",
+        "True",
+        "False",
+        "Or",
+        "And",
+        "Not",
+        "Eq",
+        "Classical",
+        "MathWars",
+    }
+)
 _SLEDGEHAMMERS = frozenset({"omega", "decide", "simp", "simp_all", "aesop", "grind", "tauto"})
 
 
@@ -588,7 +698,11 @@ def canonicalize_proof(tactic_body: str) -> tuple[str, str]:
         if tok in ("intro", "by_contra", "by_cases") and i + 1 < len(tokens):
             out.append(tok)
             i += 1
-            while i < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_']*$", tokens[i]) and tokens[i] not in _LEAN_KEYWORDS:
+            while (
+                i < len(tokens)
+                and re.match(r"^[A-Za-z_][A-Za-z0-9_']*$", tokens[i])
+                and tokens[i] not in _LEAN_KEYWORDS
+            ):
                 name = tokens[i]
                 if name not in rename:
                     rename[name] = f"v{len(rename)}"

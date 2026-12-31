@@ -2,9 +2,10 @@ import 'package:flutter/material.dart';
 
 import 'models/models.dart';
 import 'services/api_client.dart';
+import 'services/dag_stream.dart';
 import 'widgets/algebra_repl.dart';
 import 'widgets/fitch_editor.dart';
-import 'widgets/kata_studio.dart';
+import 'widgets/sequent_studio.dart';
 import 'widgets/solutions_gallery.dart';
 
 void main() {
@@ -16,11 +17,15 @@ class MathWarsApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final baseTheme = ThemeData.dark(useMaterial3: true);
     return MaterialApp(
       title: 'MathWars',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: true).copyWith(
+      theme: baseTheme.copyWith(
         scaffoldBackgroundColor: const Color(0xFF0B0E14),
+        textTheme: baseTheme.textTheme.apply(
+          fontFamilyFallback: const ['Noto Sans Math'],
+        ),
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFF38BDF8),
           secondary: Color(0xFF34D399),
@@ -41,153 +46,214 @@ class ArenaShell extends StatefulWidget {
 
 class _ArenaShellState extends State<ArenaShell> {
   final MathWarsApiClient _api = MathWarsApiClient();
-  List<KataModel> _katas = [];
-  KataModel? _selectedKata;
-  FitchScope _fitchRoot = FitchScope(id: 's_root');
-  String _leanBody = '';
-  VerificationResultModel? _verification;
+  late final ProofDagStreamService _dagStream = ProofDagStreamService(api: _api);
+
+  List<SequentModel> _sequents = [];
+  SequentModel? _selectedSequent;
+  String? _selectedStateId;
+  ProofNodeModel? _fallbackNode;
+
   Map<String, dynamic>? _aiSuggestion;
   String? _lastInteractionId;
-  bool _loadingKatas = true;
+  String _replExpressionOverride = '';
+  bool _loadingSequents = true;
   bool _verifying = false;
+  bool _mctsBusy = false;
   bool _aiBusy = false;
-  int _rightTab = 0; // 0 = Applied Algebra REPL, 1 = Solutions Gallery
+  int _rightTab = 0; // 0 = Explanaria Domain & Algebra, 1 = Solutions
   int _galleryTick = 0;
   String? _loadError;
 
   @override
   void initState() {
     super.initState();
-    _loadKatas();
+    _loadSequents();
   }
 
-  Future<void> _loadKatas({String? selectId}) async {
+  @override
+  void dispose() {
+    _dagStream.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSequents({String? selectId}) async {
     setState(() {
-      _loadingKatas = true;
+      _loadingSequents = true;
       _loadError = null;
     });
     try {
-      final list = await _api.listKatas();
+      final list = await _api.listSequents();
       if (!mounted) return;
       setState(() {
-        _katas = list;
-        _loadingKatas = false;
+        _sequents = list;
+        _loadingSequents = false;
       });
       if (list.isNotEmpty) {
         final target = selectId != null
-            ? list.firstWhere((k) => k.id == selectId, orElse: () => list.first)
-            : (_selectedKata ?? list.first);
-        await _selectKata(target.id);
+            ? list.firstWhere((s) => s.id == selectId, orElse: () => list.first)
+            : (_selectedSequent ?? list.first);
+        await _selectSequent(target.id);
       }
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _loadingKatas = false;
+        _loadingSequents = false;
         _loadError = e.toString().replaceFirst('Exception: ', '');
       });
     }
   }
 
-  Future<void> _selectKata(String kataId) async {
-    final detail = await _api.getKata(kataId);
+  Future<void> _selectSequent(String sequentId) async {
+    final detail = await _api.getSequent(sequentId);
     if (!mounted) return;
+    final initialNode = ProofNodeModel(
+      stateId: detail.rootStateId.isNotEmpty ? detail.rootStateId : 'root',
+      sequentId: detail.id,
+      op: const ['@init'],
+      visits: 0,
+      valueSum: 0.0,
+      childrenIds: const [],
+      sheet: detail.starterSheet ?? SheetModel.empty(),
+      leanBody: detail.starterLean,
+    );
     setState(() {
-      _selectedKata = detail;
-      _fitchRoot = detail.starterFitch ?? FitchScope(id: 's_root');
-      _leanBody = detail.starterLean;
-      _verification = null;
+      _selectedSequent = detail;
+      _selectedStateId = initialNode.stateId;
+      _fallbackNode = initialNode;
+      _replExpressionOverride = detail.replExpression;
       _aiSuggestion = null;
       _lastInteractionId = null;
     });
   }
 
-  Future<void> _syncFitchToLean() async {
-    final kata = _selectedKata;
-    if (kata == null) return;
-    final res = await _api.syncFitch(
-      theoremSignature: kata.theoremSignature,
-      fitchTree: _fitchRoot,
-    );
-    if (!mounted) return;
-    setState(() => _leanBody = (res['lean_body'] ?? '').toString());
-  }
-
-  Future<void> _syncLeanToFitch() async {
-    final kata = _selectedKata;
-    if (kata == null) return;
-    final res = await _api.syncFitch(
-      theoremSignature: kata.theoremSignature,
-      leanBody: _leanBody,
-    );
-    if (!mounted) return;
-    if (res['fitch_tree'] is Map) {
+  Future<void> _dispatchOp(ProofNodeModel current, dynamic op, {bool verifyKernel = false}) async {
+    final seq = _selectedSequent;
+    if (seq == null) return;
+    setState(() => _verifying = verifyKernel);
+    try {
+      final res = await _api.stepDag(
+        sequentId: seq.id,
+        parentStateId: current.stateId,
+        op: op,
+        verifyKernel: verifyKernel,
+      );
+      if (!mounted) return;
       setState(() {
-        _fitchRoot = FitchScope.fromJson(Map<String, dynamic>.from(res['fitch_tree'] as Map));
+        _selectedStateId = res.node.stateId;
+        _fallbackNode = res.node;
+        _verifying = false;
+        _aiSuggestion = null;
       });
+      _dagStream.publishLocalNodes(seq.id, res.nodes);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _verifying = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
+      );
     }
   }
 
-  Future<void> _check({required bool submit}) async {
-    final kata = _selectedKata;
-    if (kata == null) return;
+  Future<void> _runMcts(ProofNodeModel current) async {
+    final seq = _selectedSequent;
+    if (seq == null) return;
+    setState(() => _mctsBusy = true);
+    try {
+      final res = await _api.searchDagMcts(
+        sequentId: seq.id,
+        rootStateId: current.stateId,
+        rollouts: 2,
+      );
+      final nodes = ((res['nodes'] as List?) ?? const [])
+          .map((e) => ProofNodeModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      final winId = res['winning_state_id']?.toString();
+      if (!mounted) return;
+      setState(() {
+        _mctsBusy = false;
+        if (winId != null && winId.isNotEmpty) {
+          _selectedStateId = winId;
+        }
+      });
+      _dagStream.publishLocalNodes(seq.id, nodes);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _mctsBusy = false);
+    }
+  }
+
+  Future<void> _checkOrSubmit(ProofNodeModel current, {required bool submit}) async {
+    final seq = _selectedSequent;
+    if (seq == null) return;
     setState(() => _verifying = true);
     try {
       final res = submit
-          ? await _api.submitProof(kataId: kata.id, fitchTree: _fitchRoot, leanBody: _leanBody)
+          ? await _api.submitProof(
+              sequentId: seq.id,
+              stateId: current.stateId,
+              sheet: current.sheet,
+              leanBody: current.leanBody,
+            )
           : await _api.verifyProof(
-              kataId: kata.id,
-              fitchTree: _fitchRoot,
-              leanBody: _leanBody,
+              sequentId: seq.id,
+              stateId: current.stateId,
+              sheet: current.sheet,
+              leanBody: current.leanBody,
               allowSorry: true,
             );
       final ver = VerificationResultModel.fromJson(
         Map<String, dynamic>.from(res['verification'] as Map),
       );
+      final updatedSheet = res['sheet'] is Map
+          ? SheetModel.fromJson(Map<String, dynamic>.from(res['sheet'] as Map))
+          : current.sheet;
+      final updatedNode = ProofNodeModel(
+        stateId: current.stateId,
+        sequentId: current.sequentId,
+        parentId: current.parentId,
+        op: current.op,
+        visits: current.visits,
+        valueSum: current.valueSum,
+        childrenIds: current.childrenIds,
+        sheet: updatedSheet,
+        leanBody: (res['lean_body'] ?? current.leanBody).toString(),
+        verification: ver,
+      );
+      final refreshedNodes = await _api.getSequentDag(seq.id);
       if (!mounted) return;
       setState(() {
-        _verification = ver;
-        _leanBody = (res['lean_body'] ?? _leanBody).toString();
+        _fallbackNode = updatedNode;
         _verifying = false;
         if (submit && res['accepted'] == true) {
-          kata.solved = true;
-          for (final k in _katas) {
-            if (k.id == kata.id) k.solved = true;
+          seq.solved = true;
+          for (final s in _sequents) {
+            if (s.id == seq.id) s.solved = true;
           }
           _galleryTick++;
           _rightTab = 1;
         }
       });
+      _dagStream.publishLocalNodes(
+        seq.id,
+        refreshedNodes.map((n) => n.stateId == updatedNode.stateId ? updatedNode : n).toList(),
+      );
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _verifying = false;
-        _verification = VerificationResultModel(
-          verified: false,
-          kernelAvailable: false,
-          elapsedMs: 0,
-          axioms: const [],
-          constructive: false,
-          diagnostics: const [],
-          goalSummary: '',
-          errorReason: e.toString().replaceFirst('Exception: ', ''),
-        );
-      });
+      setState(() => _verifying = false);
     }
   }
 
-  Future<void> _compileStep(String stepIntent, {bool deep = false}) async {
-    final kata = _selectedKata;
-    if (kata == null) return;
+  Future<void> _compileStep(ProofNodeModel current, String stepIntent) async {
+    final seq = _selectedSequent;
+    if (seq == null) return;
     setState(() => _aiBusy = true);
     try {
-      await _syncFitchToLean();
       final res = await _api.compileStep(
-        kataId: kata.id,
-        currentLeanBody: _leanBody,
+        sequentId: seq.id,
+        currentLeanBody: current.leanBody,
         stepRequest: stepIntent,
-        kernelError: _verification?.errorReason ?? '',
+        kernelError: current.verification?.errorReason ?? '',
         previousInteractionId: _lastInteractionId,
-        deep: deep,
       );
       if (!mounted) return;
       setState(() {
@@ -207,28 +273,19 @@ class _ArenaShellState extends State<ArenaShell> {
     }
   }
 
-  void _insertLeanStep(String tactic) {
-    final next = _leanBody.trim().isEmpty ? '  $tactic' : '${_leanBody.trimRight()}\n  $tactic';
-    setState(() {
-      _leanBody = next;
-      _aiSuggestion = null;
-    });
-    _syncLeanToFitch();
-  }
-
-  Future<void> _openKataStudio() async {
-    final created = await showDialog<KataModel?>(
+  Future<void> _openSequentStudio() async {
+    final created = await showDialog<SequentModel?>(
       context: context,
-      builder: (_) => KataStudioDialog(api: _api),
+      builder: (_) => SequentStudioDialog(api: _api),
     );
     if (created != null) {
-      await _loadKatas(selectId: created.id);
+      await _loadSequents(selectId: created.id);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final kata = _selectedKata;
+    final seq = _selectedSequent;
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF0F141E),
@@ -238,7 +295,7 @@ class _ArenaShellState extends State<ArenaShell> {
             Text(
               'MATHWARS',
               style: TextStyle(
-                fontFamily: 'monospace',
+                fontFamily: 'JetBrains Mono',
                 fontWeight: FontWeight.w800,
                 letterSpacing: 1.8,
                 fontSize: 16,
@@ -246,124 +303,162 @@ class _ArenaShellState extends State<ArenaShell> {
             ),
             SizedBox(width: 12),
             Text(
-              'Fitch · Applied Algebra · Lean 4 Kernel',
+              'Homoiconic Fitch · Explanaria · Belnap A4 · Lean 4',
               style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
             ),
           ],
         ),
         actions: [
           TextButton.icon(
-            onPressed: _openKataStudio,
+            onPressed: _openSequentStudio,
             icon: const Icon(Icons.auto_awesome, size: 16),
-            label: const Text('Kata Studio'),
+            label: const Text('Sequent Studio'),
           ),
           const SizedBox(width: 12),
         ],
       ),
-      body: _loadingKatas
+      body: _loadingSequents
           ? const Center(child: CircularProgressIndicator())
           : _loadError != null
               ? Center(child: Text('Backend error: $_loadError'))
-              : Row(
-                  children: [
-                    // Left Kata Worlds Rail
-                    SizedBox(
-                      width: 248,
-                      child: Container(
-                        decoration: const BoxDecoration(
-                          color: Color(0xFF0F141E),
-                          border: Border(right: BorderSide(color: Color(0xFF1F2736))),
-                        ),
-                        child: ListView(
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                          children: _buildKataGroups(),
-                        ),
-                      ),
-                    ),
+              : ProofDagQueryBuilder(
+                  service: _dagStream,
+                  sequentId: seq?.id ?? '',
+                  builder: (context, snapshot) {
+                    final dagNodes = snapshot.nodes.isNotEmpty
+                        ? snapshot.nodes
+                        : (_fallbackNode != null ? [_fallbackNode!] : const <ProofNodeModel>[]);
+                    ProofNodeModel? activeNode;
+                    if (dagNodes.isNotEmpty) {
+                      activeNode = dagNodes.firstWhere(
+                        (n) => n.stateId == _selectedStateId,
+                        orElse: () => _fallbackNode ?? dagNodes.last,
+                      );
+                      if (_fallbackNode != null &&
+                          _fallbackNode!.stateId == activeNode.stateId &&
+                          _fallbackNode!.verification != null &&
+                          activeNode.verification == null) {
+                        activeNode = _fallbackNode;
+                      }
+                    } else {
+                      activeNode = _fallbackNode;
+                    }
 
-                    // Center Interactive Fitch <-> Lean 4 Proof Workbench
-                    Expanded(
-                      flex: 5,
-                      child: kata == null
-                          ? const SizedBox.shrink()
-                          : FitchWorkbench(
-                              kata: kata,
-                              fitchRoot: _fitchRoot,
-                              leanBody: _leanBody,
-                              verification: _verification,
-                              busy: _verifying,
-                              aiBusy: _aiBusy,
-                              aiSuggestion: _aiSuggestion,
-                              onFitchChanged: () => setState(() {}),
-                              onLeanChanged: (v) => _leanBody = v,
-                              onSyncToLean: _syncFitchToLean,
-                              onSyncToFitch: _syncLeanToFitch,
-                              onCheck: () => _check(submit: false),
-                              onSubmit: () => _check(submit: true),
-                              onCompileStep: _compileStep,
-                              onApplyAiTactic: _insertLeanStep,
+                    return Row(
+                      children: [
+                        // Left Theories & Sequents Rail
+                        SizedBox(
+                          width: 248,
+                          child: Container(
+                            decoration: const BoxDecoration(
+                              color: Color(0xFF0F141E),
+                              border: Border(right: BorderSide(color: Color(0xFF1F2736))),
                             ),
-                    ),
-
-                    // Right Pane: Applied Algebra REPL / Post-Solve Solutions Gallery
-                    Expanded(
-                      flex: 4,
-                      child: Container(
-                        decoration: const BoxDecoration(
-                          border: Border(left: BorderSide(color: Color(0xFF1F2736))),
+                            child: ListView(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              children: _buildTheoryGroups(),
+                            ),
+                          ),
                         ),
-                        child: Column(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                              decoration: const BoxDecoration(
-                                color: Color(0xFF0F141E),
-                                border: Border(bottom: BorderSide(color: Color(0xFF1F2736))),
-                              ),
-                              child: Row(
-                                children: [
-                                  SegmentedButton<int>(
-                                    segments: const [
-                                      ButtonSegment(value: 0, label: Text('Algebra REPL')),
-                                      ButtonSegment(value: 1, label: Text('Solutions')),
-                                    ],
-                                    selected: {_rightTab},
-                                    onSelectionChanged: (s) => setState(() => _rightTab = s.first),
+
+                        // Center Homoiconic Fitch-Spreadsheet & Proof-DAG Workbench
+                        Expanded(
+                          flex: 5,
+                          child: (seq == null || activeNode == null)
+                              ? const SizedBox.shrink()
+                              : FitchWorkbench(
+                                  sequent: seq,
+                                  activeNode: activeNode,
+                                  dagNodes: dagNodes,
+                                  busy: _verifying,
+                                  mctsBusy: _mctsBusy,
+                                  aiBusy: _aiBusy,
+                                  aiSuggestion: _aiSuggestion,
+                                  onDispatchOp: (op, {verifyKernel = false}) =>
+                                      _dispatchOp(activeNode!, op, verifyKernel: verifyKernel),
+                                  onSelectDagNode: (target) => setState(() {
+                                    _selectedStateId = target.stateId;
+                                    _fallbackNode = target;
+                                  }),
+                                  onRunMcts: () => _runMcts(activeNode!),
+                                  onCheck: () => _checkOrSubmit(activeNode!, submit: false),
+                                  onSubmit: () => _checkOrSubmit(activeNode!, submit: true),
+                                  onCompileStep: (intent) => _compileStep(activeNode!, intent),
+                                  onInspectSubexprInRepl: (exprText) => setState(() {
+                                    _replExpressionOverride = exprText;
+                                    _rightTab = 0;
+                                  }),
+                                ),
+                        ),
+
+                        // Right Pane: Explanaria Domain Grapher / Post-Solve Solutions (Clear vs Clever)
+                        Expanded(
+                          flex: 4,
+                          child: Container(
+                            decoration: const BoxDecoration(
+                              border: Border(left: BorderSide(color: Color(0xFF1F2736))),
+                            ),
+                            child: Column(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                  decoration: const BoxDecoration(
+                                    color: Color(0xFF0F141E),
+                                    border: Border(bottom: BorderSide(color: Color(0xFF1F2736))),
                                   ),
-                                ],
-                              ),
+                                  child: Row(
+                                    children: [
+                                      SegmentedButton<int>(
+                                        segments: const [
+                                          ButtonSegment(value: 0, label: Text('Explanaria')),
+                                          ButtonSegment(value: 1, label: Text('Solutions')),
+                                        ],
+                                        selected: {_rightTab},
+                                        onSelectionChanged: (s) => setState(() => _rightTab = s.first),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Expanded(
+                                  child: (seq == null || activeNode == null)
+                                      ? const SizedBox.shrink()
+                                      : _rightTab == 0
+                                          ? AlgebraReplPane(
+                                              api: _api,
+                                              initialExpression: _replExpressionOverride,
+                                              sheet: activeNode.sheet,
+                                              onPromoteStep: (stepTac) {
+                                                final cur = activeNode!;
+                                                final nextLean = cur.leanBody.trim().isEmpty
+                                                    ? '  $stepTac'
+                                                    : '${cur.leanBody.trimRight()}\n  $stepTac';
+                                                _dispatchOp(cur, ['@lean', nextLean]);
+                                              },
+                                            )
+                                          : SolutionsGalleryPane(
+                                              api: _api,
+                                              sequent: seq,
+                                              refreshTick: _galleryTick,
+                                            ),
+                                ),
+                              ],
                             ),
-                            Expanded(
-                              child: kata == null
-                                  ? const SizedBox.shrink()
-                                  : _rightTab == 0
-                                      ? AlgebraReplPane(
-                                          api: _api,
-                                          initialExpression: kata.replExpression,
-                                          onPromoteStep: _insertLeanStep,
-                                        )
-                                      : SolutionsGalleryPane(
-                                          api: _api,
-                                          kata: kata,
-                                          refreshTick: _galleryTick,
-                                        ),
-                            ),
-                          ],
+                          ),
                         ),
-                      ),
-                    ),
-                  ],
+                      ],
+                    );
+                  },
                 ),
     );
   }
 
-  List<Widget> _buildKataGroups() {
-    final worlds = <String, List<KataModel>>{};
-    for (final k in _katas) {
-      worlds.putIfAbsent(k.world, () => []).add(k);
+  List<Widget> _buildTheoryGroups() {
+    final theories = <String, List<SequentModel>>{};
+    for (final s in _sequents) {
+      theories.putIfAbsent(s.theory, () => []).add(s);
     }
     final widgets = <Widget>[];
-    for (final entry in worlds.entries) {
+    for (final entry in theories.entries) {
       widgets.add(
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
@@ -378,25 +473,25 @@ class _ArenaShellState extends State<ArenaShell> {
           ),
         ),
       );
-      for (final k in entry.value) {
-        final active = _selectedKata?.id == k.id;
+      for (final s in entry.value) {
+        final active = _selectedSequent?.id == s.id;
         widgets.add(
           InkWell(
-            onTap: () => _selectKata(k.id),
+            onTap: () => _selectSequent(s.id),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               color: active ? const Color(0xFF172030) : Colors.transparent,
               child: Row(
                 children: [
                   Icon(
-                    k.solved ? Icons.check_circle : Icons.circle_outlined,
+                    s.solved ? Icons.check_circle : Icons.circle_outlined,
                     size: 14,
-                    color: k.solved ? const Color(0xFF34D399) : const Color(0xFF475569),
+                    color: s.solved ? const Color(0xFF34D399) : const Color(0xFF475569),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      k.title,
+                      s.title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -408,9 +503,9 @@ class _ArenaShellState extends State<ArenaShell> {
                   ),
                   const SizedBox(width: 6),
                   Text(
-                    '${k.kyu}k',
+                    'T${s.tier}',
                     style: const TextStyle(
-                      fontFamily: 'monospace',
+                      fontFamily: 'JetBrains Mono',
                       fontSize: 11,
                       color: Color(0xFF38BDF8),
                     ),

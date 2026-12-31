@@ -31,3 +31,7 @@ where = ["backend"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["backend"]
+
+[tool.ruff]
+line-length = 120
+

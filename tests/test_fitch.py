@@ -60,7 +60,13 @@ def test_fitch_calc_and_induction_compilation() -> None:
                     FitchLine(id="aih", label="ih", formula="IH", rule="Assume", kind="assumption"),
                 ],
                 items=[
-                    FitchLine(id="c1", formula="2 * sumTo (k + 1) = 2 * sumTo k + 2 * (k + 1)", rule="Calc", tactic="omega", kind="calc"),
+                    FitchLine(
+                        id="c1",
+                        formula="2 * sumTo (k + 1) = 2 * sumTo k + 2 * (k + 1)",
+                        rule="Calc",
+                        tactic="omega",
+                        kind="calc",
+                    ),
                     FitchLine(id="c2", formula="= (k + 1) * (k + 2)", rule="Calc", tactic="omega", kind="calc"),
                 ],
             ),
@@ -74,12 +80,7 @@ def test_fitch_calc_and_induction_compilation() -> None:
 
 
 def test_lean_to_fitch_roundtrip_and_latex() -> None:
-    lean_body = (
-        "  intro hnq\n"
-        "  intro hp\n"
-        "  have hq : Q := by exact hpq hp\n"
-        "  exact hnq hq"
-    )
+    lean_body = "  intro hnq\n  intro hp\n  have hq : Q := by exact hpq hp\n  exact hnq hq"
     tree = lean_to_fitch(lean_body, theorem_signature="{P Q : Prop} (hpq : P → Q) : ¬Q → ¬P")
     assert len(tree.assumptions) == 1
     assert tree.assumptions[0].label == "hpq"

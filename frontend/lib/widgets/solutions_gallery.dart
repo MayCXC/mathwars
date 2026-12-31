@@ -4,20 +4,19 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import 'math_view.dart';
 
-/// Codewars-style Post-Solve Solutions Gallery ranked via RACE + RM3 + MMR.
-/// Unlocks only after Lean 4 kernel verification (0 sorry, standard axioms).
-/// Supports per-card Fitch Box <-> Raw Lean 4 rendering so humans can read
-/// agent-submitted Lean proofs visually.
+/// Post-Solve Solutions Pane ranked via RACE + RM3 + MMR across `Clear` and `Clever`.
+/// Unlocks only after Lean 4 kernel verification (`0 sorry`, standard axioms).
+/// Supports per-card Option A Fitch Sheet (`MathJsonView` rows) <-> Lean 4 view.
 class SolutionsGalleryPane extends StatefulWidget {
   const SolutionsGalleryPane({
     super.key,
     required this.api,
-    required this.kata,
+    required this.sequent,
     required this.refreshTick,
   });
 
   final MathWarsApiClient api;
-  final KataModel kata;
+  final SequentModel sequent;
   final int refreshTick;
 
   @override
@@ -25,7 +24,7 @@ class SolutionsGalleryPane extends StatefulWidget {
 }
 
 class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
-  GalleryResponse? _gallery;
+  SolutionsResponseModel? _gallery;
   String _axis = 'balanced';
   double _mmrLambda = 0.72;
   bool _loading = false;
@@ -41,7 +40,8 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
   @override
   void didUpdateWidget(covariant SolutionsGalleryPane oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.kata.id != widget.kata.id || oldWidget.refreshTick != widget.refreshTick) {
+    if (oldWidget.sequent.id != widget.sequent.id ||
+        oldWidget.refreshTick != widget.refreshTick) {
       _load();
     }
   }
@@ -50,7 +50,7 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
     setState(() => _loading = true);
     try {
       final res = await widget.api.getSolutions(
-        kataId: widget.kata.id,
+        sequentId: widget.sequent.id,
         axis: _axis,
         mmrLambda: _mmrLambda,
       );
@@ -70,64 +70,73 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
     await _load();
   }
 
-  Future<void> _explain(GallerySolution sol) async {
+  Future<void> _explain(SolutionCardModel sol) async {
     try {
-      final ann = await widget.api.annotateProof(kataId: widget.kata.id, leanBody: sol.leanBody);
+      final ann = await widget.api.annotateProof(
+        sequentId: widget.sequent.id,
+        leanBody: sol.leanBody,
+      );
       if (!mounted) return;
       setState(() => _annotations[sol.id] = ann);
     } catch (_) {}
   }
 
-  Widget _buildReadOnlyFitch(FitchScope scope, int depth) {
+  Widget _buildReadOnlySheet(SheetModel sheet) {
     const barColors = [Color(0xFF38BDF8), Color(0xFFA78BFA), Color(0xFF34D399)];
-    final color = barColors[depth % barColors.length];
-    return Container(
-      margin: EdgeInsets.only(left: depth == 0 ? 0 : 12, top: 3, bottom: 3),
-      padding: const EdgeInsets.only(left: 8, top: 2, bottom: 2),
-      decoration: BoxDecoration(border: Border(left: BorderSide(color: color, width: 2))),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (final a in scope.assumptions)
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final c in sheet.cells)
+          if (c.role != 'domain')
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 2),
-              child: MathView(
-                a.displayLatex,
-                fontSize: 12.5,
-                color: const Color(0xFF93C5FD),
+              child: Row(
+                children: [
+                  for (var d = 0; d <= c.depth; d++)
+                    Container(
+                      width: 8,
+                      height: 20,
+                      margin: const EdgeInsets.only(right: 2),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          left: BorderSide(color: barColors[d % barColors.length], width: 2),
+                        ),
+                      ),
+                    ),
+                  if (c.label.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Text(
+                        '${c.label}:',
+                        style: const TextStyle(
+                          fontFamily: 'JetBrains Mono',
+                          fontSize: 11,
+                          color: Color(0xFF38BDF8),
+                        ),
+                      ),
+                    ),
+                  Expanded(
+                    child: MathJsonView(
+                      c.mathJson,
+                      fontSize: 12.5,
+                      color: c.role == 'hypothesis'
+                          ? const Color(0xFF93C5FD)
+                          : const Color(0xFFE2E8F0),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    c.rule,
+                    style: const TextStyle(
+                      fontFamily: 'JetBrains Mono',
+                      fontSize: 10.5,
+                      color: Color(0xFFFBBF24),
+                    ),
+                  ),
+                ],
               ),
             ),
-          if (scope.assumptions.isNotEmpty)
-            Container(height: 1, margin: const EdgeInsets.symmetric(vertical: 2), color: color.withValues(alpha: 0.5)),
-          for (final it in scope.items)
-            if (it is FitchScope)
-              _buildReadOnlyFitch(it, depth + 1)
-            else if (it is FitchLine)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: MathView(
-                        it.displayLatex,
-                        fontSize: 12.5,
-                        color: const Color(0xFFE2E8F0),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      it.rule,
-                      style: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 11,
-                        color: Color(0xFFFBBF24),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-        ],
-      ),
+      ],
     );
   }
 
@@ -149,7 +158,7 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
               Text(
                 g?.message.isNotEmpty == true
                     ? g!.message
-                    : 'Verify a Lean 4 proof (0 sorry) to unlock the Solutions Gallery.',
+                    : 'Verify a Lean 4 proof (0 sorry) to unlock Solutions.',
                 textAlign: TextAlign.center,
                 style: const TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
               ),
@@ -162,7 +171,6 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Axis + MMR Diversity Controls
         Container(
           padding: const EdgeInsets.all(12),
           decoration: const BoxDecoration(
@@ -177,7 +185,7 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
                   SegmentedButton<String>(
                     segments: const [
                       ButtonSegment(value: 'balanced', label: Text('Balanced')),
-                      ButtonSegment(value: 'best_practice', label: Text('Best Practice')),
+                      ButtonSegment(value: 'clear', label: Text('Clear')),
                       ButtonSegment(value: 'clever', label: Text('Clever')),
                     ],
                     selected: {_axis},
@@ -190,8 +198,8 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
                   Text(
                     g.rankingEngine,
                     style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11,
+                      fontFamily: 'JetBrains Mono',
+                      fontSize: 10.5,
                       color: Color(0xFF64748B),
                     ),
                   ),
@@ -219,8 +227,6 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
             ],
           ),
         ),
-
-        // Canonical Grouped Solution Cards
         Expanded(
           child: ListView.builder(
             padding: const EdgeInsets.all(12),
@@ -228,7 +234,7 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
             itemBuilder: (context, idx) {
               final sol = g.solutions[idx];
               final ann = _annotations[sol.id];
-              final showFitch = _fitchViewIds.contains(sol.id);
+              final showFitch = _fitchViewIds.contains(sol.id) && sol.sheet != null;
               final constructive = sol.metrics['constructive'] == true;
               final steps = sol.metrics['step_count'] ?? 0;
 
@@ -256,10 +262,10 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
                         ),
                         const Spacer(),
                         Text(
-                          'BP ${(sol.bestPracticeRating * 100).round()}% · CL ${(sol.cleverRating * 100).round()}%',
+                          'Clear ${(sol.clearRating * 100).round()}% · Clever ${(sol.cleverRating * 100).round()}%',
                           style: const TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 11.5,
+                            fontFamily: 'JetBrains Mono',
+                            fontSize: 11,
                             color: Color(0xFF38BDF8),
                           ),
                         ),
@@ -281,11 +287,12 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: showFitch
-                          ? _buildReadOnlyFitch(sol.fitchTree, 0)
+                          ? _buildReadOnlySheet(sol.sheet!)
                           : SelectableText(
                               sol.leanBody,
                               style: const TextStyle(
-                                fontFamily: 'monospace',
+                                fontFamily: 'JetBrains Mono',
+                                fontFamilyFallback: ['Noto Sans Math'],
                                 fontSize: 12,
                                 height: 1.45,
                                 color: Color(0xFFE2E8F0),
@@ -313,25 +320,26 @@ class _SolutionsGalleryPaneState extends State<SolutionsGalleryPane> {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         OutlinedButton(
-                          onPressed: () => _vote(sol.id, 'best_practice'),
-                          child: Text('Best Practice (${sol.rawVotes['best_practice'] ?? 0})'),
+                          onPressed: () => _vote(sol.id, 'clear'),
+                          child: Text('Clear (${sol.rawVotes['clear'] ?? 0})'),
                         ),
                         OutlinedButton(
                           onPressed: () => _vote(sol.id, 'clever'),
                           child: Text('Clever (${sol.rawVotes['clever'] ?? 0})'),
                         ),
-                        TextButton(
-                          onPressed: () {
-                            setState(() {
-                              if (showFitch) {
-                                _fitchViewIds.remove(sol.id);
-                              } else {
-                                _fitchViewIds.add(sol.id);
-                              }
-                            });
-                          },
-                          child: Text(showFitch ? 'Raw Lean 4' : 'Fitch View'),
-                        ),
+                        if (sol.sheet != null)
+                          TextButton(
+                            onPressed: () {
+                              setState(() {
+                                if (showFitch) {
+                                  _fitchViewIds.remove(sol.id);
+                                } else {
+                                  _fitchViewIds.add(sol.id);
+                                }
+                              });
+                            },
+                            child: Text(showFitch ? 'Lean 4' : 'Fitch Sheet'),
+                          ),
                         TextButton(
                           onPressed: () => _explain(sol),
                           child: const Text('Explain'),
