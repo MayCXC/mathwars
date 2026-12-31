@@ -179,3 +179,60 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     assert len(alg_json["plot"]["series"]) == 2
     assert isinstance(alg_json["plot"]["series"][0]["math_json"], list)
     assert isinstance(alg_json["pods"][0]["math_json"], list)
+
+
+def test_builtin_mcp_catalog_prompts_memory_and_tool_agent(tmp_path: Path) -> None:
+    client = _make_test_client(tmp_path)
+
+    # 1. MCP 3-pillar catalog (Tools + Prompts + Resources)
+    r_cat = client.get("/api/mcp/catalog")
+    assert r_cat.status_code == 200
+    cat = r_cat.json()
+    assert len(cat["tools"]) >= 10
+    assert len(cat["prompts"]) == 4
+    assert len(cat["resources"]) == 4
+
+    # 2. Hydrated MCP prompt rendering
+    r_pr = client.get("/api/mcp/prompts/fitch_guided_derivation?sequent_id=alg_am_gm_int")
+    assert r_pr.status_code == 200
+    assert "sequent_am_gm" in r_pr.json()["rendered"]
+
+    # 3. Persistent solver memory CRUD with normative MathJSON AST projection
+    r_mem = client.post(
+        "/api/memory",
+        json={
+            "title": "Square non-negativity",
+            "content": "Complete the square via MathWars.int_sq_nonneg (a - b)",
+            "formula": "0 <= (a - b)^2",
+            "sequent_id": "alg_am_gm_int",
+        },
+    )
+    assert r_mem.status_code == 200
+    saved_mem = r_mem.json()["memory"]
+    assert saved_mem["math_json"][0] == "LessEqual"
+
+    r_mem_list = client.get("/api/memory?query=square")
+    assert r_mem_list.status_code == 200
+    assert len(r_mem_list.json()["memories"]) == 1
+
+    # 4. Built-in Agent · MCP chat executes homoiconic Level-2 tool call and updates Proof-DAG
+    r_seq = client.get("/api/sequents/alg_am_gm_int")
+    root_sid = r_seq.json()["root_state_id"]
+    r_chat = client.post(
+        "/api/agent/chat",
+        json={
+            "sequent_id": "alg_am_gm_int",
+            "state_id": root_sid,
+            "message": '(@add claim "0 <= (a - b) * (a - b)" Have "exact MathWars.int_sq_nonneg (a - b)")',
+        },
+    )
+    assert r_chat.status_code == 200
+    chat_res = r_chat.json()
+    assert chat_res["active_state_id"] != root_sid
+    assert chat_res["tool_traces"][0]["tool"] == "step_proof_dag"
+    assert len(chat_res["nodes"]) >= 2
+
+    # 5. Delete memory entry
+    r_del = client.delete(f"/api/memory/{saved_mem['id']}")
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True

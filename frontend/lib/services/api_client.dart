@@ -51,6 +51,15 @@ class MathWarsApiClient {
     return body;
   }
 
+  Future<Map<String, dynamic>> _delete(String path) async {
+    final res = await _client.delete(_uri(path));
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode >= 400) {
+      throw Exception(body['detail'] ?? 'Request failed (${res.statusCode})');
+    }
+    return body;
+  }
+
   Future<Map<String, dynamic>> getHealth() => _get('/api/health');
 
   Future<List<SequentModel>> listSequents() async {
@@ -209,4 +218,66 @@ class MathWarsApiClient {
 
   Future<Map<String, dynamic>> generateSequent(String topicPrompt) =>
       _post('/api/ai/generate-sequent', {'topic_prompt': topicPrompt});
+
+  Future<Map<String, dynamic>> getMcpCatalog() => _get('/api/mcp/catalog');
+
+  Future<String> getMcpPrompt({
+    required String promptName,
+    required String sequentId,
+    String stateId = '',
+  }) async {
+    final res = await _get('/api/mcp/prompts/$promptName', {
+      'sequent_id': sequentId,
+      if (stateId.isNotEmpty) 'state_id': stateId,
+    });
+    return (res['rendered'] ?? '').toString();
+  }
+
+  Future<List<Map<String, dynamic>>> listMemories({String query = ''}) async {
+    final res = await _get('/api/memory', query.isNotEmpty ? {'query': query} : null);
+    return ((res['memories'] as List?) ?? const [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<List<Map<String, dynamic>>> createMemory({
+    required String title,
+    required String content,
+    String formula = '',
+    String sequentId = '',
+  }) async {
+    final res = await _post('/api/memory', {
+      'title': title,
+      'content': content,
+      'formula': formula,
+      'sequent_id': sequentId,
+    });
+    return ((res['memories'] as List?) ?? const [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<List<Map<String, dynamic>>> deleteMemory(String memoryId) async {
+    final res = await _delete('/api/memory/$memoryId');
+    return ((res['memories'] as List?) ?? const [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> agentChat({
+    required String sequentId,
+    required String stateId,
+    required String message,
+    String? promptName,
+    String? previousInteractionId,
+    bool deep = false,
+  }) =>
+      _post('/api/agent/chat', {
+        'sequent_id': sequentId,
+        'state_id': stateId,
+        'message': message,
+        'prompt_name': ?promptName,
+        'previous_interaction_id': ?previousInteractionId,
+        'deep': deep,
+      });
 }

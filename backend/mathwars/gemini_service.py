@@ -202,6 +202,87 @@ class GeminiService:
             **parsed.model_dump(),
         }
 
+    def run_agent_turn_with_tools(
+        self,
+        *,
+        user_message: str,
+        system_context: str,
+        tools: list[dict[str, Any]],
+        tool_executor: Callable[[str, dict[str, Any]], dict[str, Any]],
+        previous_interaction_id: str | None = None,
+        deep: bool = False,
+        max_tool_rounds: int = 4,
+    ) -> dict[str, Any]:
+        """Multi-step Interactions API agent loop with MCP tool calling & `previous_interaction_id` memory."""
+        if not self.configured:
+            raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
+        import json
+
+        model = self.settings.model_deep if deep else self.settings.model_interactive
+        client = self._get_client()
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "system_instruction": system_context,
+            "input": user_message,
+            "tools": tools,
+        }
+        if previous_interaction_id:
+            kwargs["previous_interaction_id"] = previous_interaction_id
+
+        interaction = _with_backoff(lambda: client.interactions.create(**kwargs))
+        tool_traces: list[dict[str, Any]] = []
+
+        for _ in range(max_tool_rounds):
+            steps = getattr(interaction, "steps", None) or []
+            fc_steps = [s for s in steps if getattr(s, "type", "") == "function_call"]
+            if not fc_steps:
+                break
+            result_inputs: list[dict[str, Any]] = []
+            for fc in fc_steps:
+                fname = str(getattr(fc, "name", ""))
+                fargs = dict(getattr(fc, "arguments", {}) or {})
+                call_id = str(getattr(fc, "id", ""))
+                try:
+                    out = tool_executor(fname, fargs)
+                    is_err = False
+                except Exception as exc:
+                    out = {"error": str(exc)}
+                    is_err = True
+                tool_traces.append(
+                    {
+                        "tool": fname,
+                        "arguments": fargs,
+                        "result": out,
+                        "is_error": is_err,
+                    }
+                )
+                result_inputs.append(
+                    {
+                        "type": "function_result",
+                        "call_id": call_id,
+                        "name": fname,
+                        "is_error": is_err,
+                        "result": [{"type": "text", "text": json.dumps(out)}],
+                    }
+                )
+            next_prev_id = getattr(interaction, "id", None)
+            interaction = _with_backoff(
+                lambda: client.interactions.create(
+                    model=model,
+                    system_instruction=system_context,
+                    input=result_inputs,
+                    tools=tools,
+                    previous_interaction_id=next_prev_id,
+                )
+            )
+
+        return {
+            "interaction_id": getattr(interaction, "id", None),
+            "model": model,
+            "reply": (getattr(interaction, "output_text", "") or "").strip(),
+            "tool_traces": tool_traces,
+        }
+
     def propose_mcts_ops(
         self,
         *,

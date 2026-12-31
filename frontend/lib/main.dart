@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'models/models.dart';
 import 'services/api_client.dart';
 import 'services/dag_stream.dart';
+import 'widgets/agent_mcp_pane.dart';
 import 'widgets/algebra_repl.dart';
 import 'widgets/fitch_editor.dart';
 import 'widgets/sequent_studio.dart';
@@ -230,7 +231,7 @@ class _ArenaShellState extends State<ArenaShell> {
             if (s.id == seq.id) s.solved = true;
           }
           _galleryTick++;
-          _rightTab = 1;
+          _rightTab = 2;
         }
       });
       _dagStream.publishLocalNodes(
@@ -411,7 +412,8 @@ class _ArenaShellState extends State<ArenaShell> {
                                       SegmentedButton<int>(
                                         segments: const [
                                           ButtonSegment(value: 0, label: Text('Explanaria')),
-                                          ButtonSegment(value: 1, label: Text('Solutions')),
+                                          ButtonSegment(value: 1, label: Text('Agent · MCP')),
+                                          ButtonSegment(value: 2, label: Text('Solutions')),
                                         ],
                                         selected: {_rightTab},
                                         onSelectionChanged: (s) => setState(() => _rightTab = s.first),
@@ -435,11 +437,21 @@ class _ArenaShellState extends State<ArenaShell> {
                                                 _dispatchOp(cur, ['@lean', nextLean]);
                                               },
                                             )
-                                          : SolutionsGalleryPane(
-                                              api: _api,
-                                              sequent: seq,
-                                              refreshTick: _galleryTick,
-                                            ),
+                                          : _rightTab == 1
+                                              ? AgentMcpPane(
+                                                  api: _api,
+                                                  sequent: seq,
+                                                  activeNode: activeNode,
+                                                  onDagUpdated: (nextStateId, nodes) {
+                                                    setState(() => _selectedStateId = nextStateId);
+                                                    _dagStream.publishLocalNodes(seq.id, nodes);
+                                                  },
+                                                )
+                                              : SolutionsGalleryPane(
+                                                  api: _api,
+                                                  sequent: seq,
+                                                  refreshTick: _galleryTick,
+                                                ),
                                 ),
                               ],
                             ),

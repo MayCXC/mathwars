@@ -28,7 +28,15 @@ from .fitch import (
 from .gemini_service import GeminiService
 from .lean_kernel import LeanKernelVerifier
 from .mathjson import expr_to_mathjson
-from .mcp_server import build_mcp_server, execute_dag_step
+from .mcp_server import (
+    AGENT_TOOL_DECLARATIONS,
+    HOMOICONIC_OPS_SPEC,
+    build_mcp_server,
+    execute_agent_tool,
+    execute_dag_step,
+    get_mcp_catalog,
+    render_mcp_prompt,
+)
 from .mcts import run_mcts_search
 from .sheet import (
     Sheet,
@@ -118,6 +126,22 @@ class GenerateSequentRequest(BaseModel):
 class VoteRequest(BaseModel):
     axis: str  # "clear" | "clever"
     value: float = 1.0
+
+
+class MemoryCreateRequest(BaseModel):
+    title: str
+    content: str
+    formula: str = ""
+    sequent_id: str = ""
+
+
+class AgentChatRequest(BaseModel):
+    sequent_id: str
+    state_id: str | None = None
+    message: str
+    prompt_name: str | None = None
+    previous_interaction_id: str | None = None
+    deep: bool = False
 
 
 _COOKIE_NAME = "mathwars_sid"
@@ -625,6 +649,165 @@ def create_app(
             "draft": draft,
             "verification": ver.to_dict(),
             "published_sequent": published_sequent,
+        }
+
+    # --- Built-in MCP Catalog, Prompts, Persistent Solver Memory & Tool-Using Agent ---
+
+    @app.get("/api/mcp/catalog")
+    def api_mcp_catalog() -> dict[str, Any]:
+        return get_mcp_catalog()
+
+    @app.get("/api/mcp/prompts/{prompt_name}")
+    def api_mcp_prompt(
+        prompt_name: str,
+        sequent_id: str,
+        state_id: str = "",
+        expression: str = "",
+    ) -> dict[str, Any]:
+        try:
+            rendered = render_mcp_prompt(
+                prompt_name=prompt_name,
+                store=mw_store,
+                sequent_id=sequent_id,
+                state_id=state_id,
+                expression=expression,
+            )
+            return {"prompt_name": prompt_name, "sequent_id": sequent_id, "rendered": rendered}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/memory")
+    def api_list_memory(request: Request, response: Response, query: str = "") -> dict[str, Any]:
+        sid = get_or_issue_solver_id(request, response)
+        return {"solver_id": sid, "memories": mw_store.list_solver_memories(sid, query=query)}
+
+    @app.post("/api/memory")
+    def api_create_memory(req: MemoryCreateRequest, request: Request, response: Response) -> dict[str, Any]:
+        sid = get_or_issue_solver_id(request, response)
+        doc = mw_store.add_solver_memory(
+            solver_id=sid,
+            title=req.title,
+            content=req.content,
+            formula=req.formula,
+            sequent_id=req.sequent_id,
+        )
+        return {"memory": doc, "memories": mw_store.list_solver_memories(sid)}
+
+    @app.delete("/api/memory/{memory_id}")
+    def api_delete_memory(memory_id: str, request: Request, response: Response) -> dict[str, Any]:
+        sid = get_or_issue_solver_id(request, response)
+        deleted = mw_store.delete_solver_memory(sid, memory_id)
+        return {"deleted": deleted, "memories": mw_store.list_solver_memories(sid)}
+
+    @app.post("/api/agent/chat")
+    def api_agent_chat(req: AgentChatRequest, request: Request, response: Response) -> dict[str, Any]:
+        sid = get_or_issue_solver_id(request, response)
+        limiter.check(f"agent:{sid}")
+        seq = mw_store.get_sequent(req.sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
+
+        active_sid = req.state_id or seq["root_state_id"]
+        node = mw_store.get_proof_node(active_sid) or mw_store.ensure_root_proof_node(seq)
+        user_msg = req.message.strip()
+        if req.prompt_name:
+            try:
+                rendered_p = render_mcp_prompt(
+                    prompt_name=req.prompt_name,
+                    store=mw_store,
+                    sequent_id=req.sequent_id,
+                    state_id=node["state_id"],
+                )
+                user_msg = f"{rendered_p}\n\n{user_msg}".strip()
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
+
+        if not user_msg:
+            raise HTTPException(status_code=400, detail="Empty message")
+
+        # Direct homoiconic Level-2 `@op` execution works even offline without GEMINI_API_KEY
+        if user_msg.startswith(("(@", "@", '["@')):
+            out, new_sid = execute_agent_tool(
+                tool_name="step_proof_dag",
+                arguments={"op_sexpr": user_msg, "verify_kernel": True},
+                store=mw_store,
+                verifier=mw_verifier,
+                gemini=mw_gemini,
+                solver_id=sid,
+                sequent_id=req.sequent_id,
+                current_state_id=node["state_id"],
+            )
+            final_sid = new_sid or node["state_id"]
+            return {
+                "interaction_id": req.previous_interaction_id,
+                "model": "homoiconic-reducer",
+                "reply": f"Applied `{user_msg}` -> Proof-DAG state `{final_sid[:8]}` (4VL: {out.get('val4_summary')}).",
+                "tool_traces": [
+                    {
+                        "tool": "step_proof_dag",
+                        "arguments": {"op_sexpr": user_msg, "verify_kernel": True},
+                        "result": out,
+                        "is_error": False,
+                    }
+                ],
+                "active_state_id": final_sid,
+                "nodes": mw_store.list_proof_nodes(req.sequent_id),
+                "memories": mw_store.list_solver_memories(sid),
+            }
+
+        memories = mw_store.list_solver_memories(sid, limit=10)
+        mem_lines = "\n".join(
+            f"- [{m['title']}] {m['content']}" + (f" (`{m['formula']}`)" if m.get("formula") else "") for m in memories
+        )
+        system_ctx = (
+            "You are the built-in MathWars Formal Agent connected directly to the live MCP tools, "
+            "Belnap A4 4VL domain evaluator, Proof-DAG CRDT, and zero-trust Lean 4.37.1 kernel "
+            "(Core + MathWarsLib, NO Mathlib, NO sorry; available tactics include intro, have, calc, "
+            "omega, grind, simp, rw, induction, rcases, by_cases, exact).\n"
+            f"{HOMOICONIC_OPS_SPEC}\n"
+            f"Active Sequent: `{seq['title']}` (`theorem {seq['theorem_name']} {seq['theorem_signature']}`)\n"
+            f"Active Proof-DAG State `{node['state_id']}`:\n```\n{node['sheet'].get('homoiconic_fitch', '')}\n```\n"
+            f"Current Lean Body:\n```lean\n{node.get('lean_body', '')}\n```\n"
+            + (f"Solver Persistent Memory:\n{mem_lines}\n" if mem_lines else "")
+            + "Use MCP tools (`explore_algebra`, `step_proof_dag`, `check_proof`, `search_proof_mcts`, "
+            "`save_memory`, `recall_memory`) to verify claims before stating them."
+        )
+
+        tracked_sid = node["state_id"]
+
+        def _exec_tool(tname: str, targs: dict[str, Any]) -> dict[str, Any]:
+            nonlocal tracked_sid
+            res_dict, updated_sid = execute_agent_tool(
+                tool_name=tname,
+                arguments=targs,
+                store=mw_store,
+                verifier=mw_verifier,
+                gemini=mw_gemini,
+                solver_id=sid,
+                sequent_id=req.sequent_id,
+                current_state_id=tracked_sid,
+            )
+            if updated_sid:
+                tracked_sid = updated_sid
+            return res_dict
+
+        try:
+            turn = mw_gemini.run_agent_turn_with_tools(
+                user_message=user_msg,
+                system_context=system_ctx,
+                tools=AGENT_TOOL_DECLARATIONS,
+                tool_executor=_exec_tool,
+                previous_interaction_id=req.previous_interaction_id,
+                deep=req.deep,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+        return {
+            **turn,
+            "active_state_id": tracked_sid,
+            "nodes": mw_store.list_proof_nodes(req.sequent_id),
+            "memories": mw_store.list_solver_memories(sid),
         }
 
     # --- Mount Stateless Agent-Native MCP Server (Streamable HTTP at /mcp) ---

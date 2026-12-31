@@ -113,6 +113,14 @@ class MathWarsStore:
                 payload_json TEXT NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS solver_memories (
+                id TEXT PRIMARY KEY,
+                solver_id TEXT NOT NULL,
+                sequent_id TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_solver_memories_solver ON solver_memories(solver_id, created_at);
             """
         )
         self._conn.commit()
@@ -407,6 +415,84 @@ class MathWarsStore:
                     (profile["solver_id"], json.dumps(profile), now),
                 )
                 self._conn.commit()
+
+    # --- Persistent Solver Memory (Lemmas, Countermodels, Strategy Notes) ---
+
+    def add_solver_memory(
+        self,
+        *,
+        solver_id: str,
+        content: str,
+        title: str = "",
+        sequent_id: str = "",
+        formula: str = "",
+    ) -> dict[str, Any]:
+        from .mathjson import expr_to_mathjson
+
+        with self._lock:
+            now = time.time()
+            mem_id = f"mem_{uuid.uuid4().hex[:10]}"
+            clean_formula = (formula or "").strip()
+            doc = {
+                "id": mem_id,
+                "solver_id": solver_id,
+                "sequent_id": sequent_id,
+                "title": (title or content[:48]).strip(),
+                "content": content.strip(),
+                "formula": clean_formula,
+                "math_json": expr_to_mathjson(clean_formula) if clean_formula else "Nothing",
+                "created_at": now,
+            }
+            if self.backend == "firestore":
+                self._fs_col("solver_memories").document(mem_id).set(doc)
+            else:
+                assert self._conn is not None
+                self._conn.execute(
+                    "INSERT INTO solver_memories(id, solver_id, sequent_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (mem_id, solver_id, sequent_id, json.dumps(doc), now),
+                )
+                self._conn.commit()
+            return doc
+
+    def list_solver_memories(self, solver_id: str, *, query: str = "", limit: int = 30) -> list[dict[str, Any]]:
+        if self.backend == "firestore":
+            docs = [d.to_dict() for d in self._fs_col("solver_memories").where("solver_id", "==", solver_id).stream()]
+            docs.sort(key=lambda x: -float(x.get("created_at", 0.0)))
+        else:
+            assert self._conn is not None
+            rows = self._conn.execute(
+                "SELECT payload_json FROM solver_memories WHERE solver_id = ? ORDER BY created_at DESC LIMIT ?",
+                (solver_id, max(1, int(limit) * 3)),
+            ).fetchall()
+            docs = [json.loads(r["payload_json"]) for r in rows]
+        q = (query or "").strip().lower()
+        if q:
+            docs = [
+                d
+                for d in docs
+                if q in str(d.get("title", "")).lower()
+                or q in str(d.get("content", "")).lower()
+                or q in str(d.get("formula", "")).lower()
+                or q in str(d.get("sequent_id", "")).lower()
+            ]
+        return docs[: max(1, int(limit))]
+
+    def delete_solver_memory(self, solver_id: str, memory_id: str) -> bool:
+        with self._lock:
+            if self.backend == "firestore":
+                ref = self._fs_col("solver_memories").document(memory_id)
+                snap = ref.get()
+                if not snap.exists or (snap.to_dict() or {}).get("solver_id") != solver_id:
+                    return False
+                ref.delete()
+                return True
+            assert self._conn is not None
+            cur = self._conn.execute(
+                "DELETE FROM solver_memories WHERE id = ? AND solver_id = ?",
+                (memory_id, solver_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     # --- Verified Solutions & Canonical Grouping ---
 

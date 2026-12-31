@@ -43,6 +43,13 @@ w(d) = \frac{1}{1 + d}, \qquad \sum_{i=0}^{N-1} \frac{1}{1 + i} = H_N = \Theta(\
 ```
 - **RM3 + MMR:** Viewer-neighborhood interpolation paired with Maximal Marginal Relevance diversity reranking across `Clear` and `Clever` axes.
 
+### 6. Unified 3-Pillar MCP Server (`/mcp`) & Built-In Agentic Workbench (`Agent · MCP`)
+External coding agents (`npx add-mcp "<origin>/mcp"`) and the in-browser `Agent · MCP` console share one tool, prompt, resource, and persistent-memory surface:
+- **Tools (`@mcp.tool`):** `list_sequents`, `get_sequent`, `step_proof_dag`, `search_proof_mcts`, `explore_algebra`, `check_proof`, `submit_solution`, `get_solutions`, `vote_solution`, `save_memory`, `recall_memory`.
+- **Prompts (`@mcp.prompt`):** `fitch_guided_derivation`, `belnap_countermodel_audit`, `explanaria_algebra_probe`, `clear_vs_clever_critique`.
+- **Resources (`@mcp.resource`):** `mathwars://sequents`, `mathwars://sequents/{sequent_id}/dag`, `mathwars://solvers/{solver_id}/memories`, `mathwars://spec/homoiconic-ops`.
+- **Stateful Multi-Turn Tool Loop:** Chains `client.interactions.create` via `previous_interaction_id` over `FunctionCallStep` / `FunctionResultStep`, injecting durable per-solver memory notes (`solver_memories` with `MathJSON` formula ASTs) and updating the live Proof-DAG on screen whenever tool calls step or branch a derivation.
+
 ## Verification & Build
 
 ```bash
