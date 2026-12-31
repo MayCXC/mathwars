@@ -38,7 +38,8 @@ class Settings:
     @classmethod
     def from_env(cls) -> Settings:
         repo_root = Path(__file__).resolve().parents[2]
-        api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        # Read strictly GEMINI_API_KEY (never GOOGLE_API_KEY, which may belong to another account in ~/.hermes/.env)
+        api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
         lean_env = Path(os.environ.get("MATHWARS_LEAN_ENV", str(repo_root / "lean_env"))).resolve()
         sqlite_path = Path(os.environ.get("MATHWARS_SQLITE_PATH", str(repo_root / ".local_mathwars.db"))).resolve()
         frontend_dist = Path(
