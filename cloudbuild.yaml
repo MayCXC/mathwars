@@ -1,10 +1,9 @@
 # Reproducible Google Cloud Build CI/CD pipeline:
-# Git push -> build OCI image (Flutter WASM + Lean 4 v4.37.1 + Python backend) -> Artifact Registry -> Cloud Run
+# Builds OCI image (Flutter WASM + Lean 4 v4.37.1 + Python backend) -> Artifact Registry -> Cloud Run
 substitutions:
   _REGION: us-central1
   _REPO: mathwars
   _SERVICE: mathwars
-  _IMAGE_TAG: $BUILD_ID
 
 options:
   machineType: E2_HIGHCPU_8
@@ -16,7 +15,7 @@ steps:
     args:
       - build
       - -t
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${_IMAGE_TAG}
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${BUILD_ID}
       - -t
       - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:latest
       - .
@@ -35,7 +34,7 @@ steps:
       - run
       - deploy
       - ${_SERVICE}
-      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${_IMAGE_TAG}
+      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${BUILD_ID}
       - --region=${_REGION}
       - --platform=managed
       - --allow-unauthenticated
@@ -47,5 +46,5 @@ steps:
       - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest
 
 images:
-  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${_IMAGE_TAG}
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${BUILD_ID}
   - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:latest
