@@ -1,0 +1,54 @@
+# Reproducible multi-stage OCI Containerfile/Dockerfile for MathWars
+# Builds:
+#   1. Flutter Web (--wasm) frontend static bundle
+#   2. Precompiled Lean 4 v4.37.1 (with bundled lean-beam) + MathWarsLib (.olean cache)
+#   3. Python FastAPI + google-genai>=3.2 + SymPy + Firestore + MCP runtime on Cloud Run
+
+# --- Stage 1: Flutter Web (--wasm) build ---
+FROM ghcr.io/cirruslabs/flutter:3.41.6 AS flutter_builder
+WORKDIR /app/frontend
+COPY frontend/pubspec.yaml frontend/pubspec.lock* ./
+RUN flutter pub get
+COPY frontend/ ./
+RUN flutter build web --wasm --release
+
+# --- Stage 2: Precompile Lean 4 v4.37.1 + MathWarsLib (.olean layer) ---
+FROM debian:bookworm-slim AS lean_builder
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates git zstd xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+ENV ELAN_HOME=/opt/elan
+ENV PATH="/opt/elan/bin:${PATH}"
+RUN curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+    | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.1
+WORKDIR /app/lean_env
+COPY lean_env/ ./
+RUN lake build MathWarsLib
+
+# --- Stage 3: Final Cloud Run runtime ---
+FROM python:3.12-slim-bookworm
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap ca-certificates libgmp10 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV ELAN_HOME=/opt/elan
+ENV PATH="/opt/elan/bin:${PATH}"
+COPY --from=lean_builder /opt/elan /opt/elan
+COPY --from=lean_builder /app/lean_env /app/lean_env
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY backend/ ./backend/
+RUN pip install --no-cache-dir -e .
+
+COPY --from=flutter_builder /app/frontend/build/web /app/frontend/build/web
+
+ENV MATHWARS_LEAN_ENV=/app/lean_env
+ENV MATHWARS_FRONTEND_DIST=/app/frontend/build/web
+ENV MATHWARS_USE_BWRAP=true
+ENV PORT=8080
+
+EXPOSE 8080
+CMD ["uvicorn", "mathwars.app:app", "--host", "0.0.0.0", "--port", "8080"]

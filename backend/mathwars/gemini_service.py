@@ -1,0 +1,372 @@
+"""Runtime Gemini API service using official `google-genai >= 3.2.0`.
+
+Strictly follows the Dec 2026 Google AI Studio Builder Guides:
+- Interactions API (`client.interactions.create` + `previous_interaction_id` + Pydantic
+  `response_format`) for interactive Fitch-step compilation, Lean proof annotation, and Kata Studio.
+- Decisions API (`client.decisions.create` on `gemini-decision-2`, `v1beta`, 0 output tokens)
+  for fast (~143ms) multi-axis style, clarity, and pedagogy rubric scoring.
+- Embeddings API (`client.models.embed_content` on `gemini-embedding-2`, `output_dimensionality=768`,
+  prompt task prefixes, never `task_type`) for RACE + RM3 + MMR style vectors.
+- Exponential backoff with random jitter on HTTP 429 / 503.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import random
+import time
+from collections.abc import Callable
+from typing import Any, TypeVar
+
+import numpy as np
+from pydantic import BaseModel, Field
+
+from .config import Settings
+
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+# --- Structured output Pydantic schemas for Interactions API ---
+
+class CompiledStepResponse(BaseModel):
+    lean_tactic: str = Field(description="Valid Lean 4 tactic(s) implementing this Fitch step.")
+    fitch_rule: str = Field(description="Concise Fitch justification label (e.g. 'Calc', 'Omega', '→E', 'Induction').")
+    explanation: str = Field(description="One crisp mathematical sentence explaining the step.")
+    alternate_idea: str = Field(default="", description="Optional alternative strategy or hint.")
+
+
+class AnnotatedLine(BaseModel):
+    line_index: int = Field(description="1-based line number in the Lean tactic body.")
+    math_summary: str = Field(description="Plain-math description of what this line establishes.")
+    fitch_rule: str = Field(description="Human-readable Fitch rule label.")
+
+
+class ProofAnnotationResponse(BaseModel):
+    strategy_summary: str = Field(description="High-level 1-2 sentence mathematical summary of the proof.")
+    lines: list[AnnotatedLine] = Field(default_factory=list)
+
+
+class GeneratedKataResponse(BaseModel):
+    title: str = Field(description="Concise, evocative Kata title.")
+    world: str = Field(description="One of: Fitch Logic, Applied Algebra, Number Theory, Prove or Disprove.")
+    kyu: int = Field(ge=1, le=8, description="Codewars-style difficulty rank (8=easiest, 1=hardest).")
+    polarity: str = Field(description="'prove' or 'disprove'.")
+    prompt: str = Field(description="Clear mathematical statement and intuition for the solver.")
+    theorem_name: str = Field(description="Valid Lean 4 snake_case identifier.")
+    theorem_signature: str = Field(
+        description="Lean 4 theorem signature after the name and before `:= by`, using only Lean Core + MathWarsLib."
+    )
+    reference_solution: str = Field(
+        description="Complete valid Lean 4 tactic body (no `sorry`) that proves the theorem."
+    )
+    repl_expression: str = Field(
+        default="",
+        description="Optional algebraic expression/relation for the interactive Desmos/SymPy exploration pane.",
+    )
+
+
+def _with_backoff(fn: Callable[[], T], *, max_attempts: int = 3) -> T:
+    """Retry transient 429 / 503 Gemini API errors with exponential backoff and random jitter."""
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_transient = any(tok in msg for tok in ("429", "503", "resource_exhausted", "unavailable", "overloaded"))
+            if not is_transient or attempt == max_attempts - 1:
+                raise
+            last_exc = exc
+            delay = (0.6 * (2 ** attempt)) + random.uniform(0.05, 0.35)
+            logger.warning("Transient Gemini API error (attempt %d/%d), retrying in %.2fs: %s", attempt + 1, max_attempts, delay, exc)
+            time.sleep(delay)
+    raise last_exc  # pragma: no cover
+
+
+def deterministic_offline_embedding(text: str, dim: int = 768) -> np.ndarray:
+    """Deterministic unit-norm fallback vector ONLY when `GEMINI_API_KEY` is unset (local offline tests)."""
+    vec = np.zeros(dim, dtype=np.float64)
+    tokens = (text or "").lower().split()
+    if not tokens:
+        vec[0] = 1.0
+        return vec
+    for tok in tokens:
+        digest = hashlib.sha256(tok.encode("utf-8")).digest()
+        idx = int.from_bytes(digest[:4], "little") % dim
+        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+        vec[idx] += sign
+        # Bigram feature for structural sensitivity
+        idx2 = int.from_bytes(digest[8:12], "little") % dim
+        vec[idx2] += 0.5 * sign
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > 1e-12 else vec
+
+
+class GeminiService:
+    """Runtime wrapper over official `google-genai` Interactions, Decisions, and Embeddings APIs."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._client: Any = None
+        self._v1beta_client: Any = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.settings.gemini_api_key)
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            from google import genai
+
+            self._client = genai.Client(api_key=self.settings.gemini_api_key)
+        return self._client
+
+    def _get_v1beta_client(self) -> Any:
+        if self._v1beta_client is None:
+            from google import genai
+
+            self._v1beta_client = genai.Client(
+                api_key=self.settings.gemini_api_key,
+                http_options={"api_version": "v1beta"},
+            )
+        return self._v1beta_client
+
+    def compile_fitch_step(
+        self,
+        *,
+        theorem_signature: str,
+        current_lean_body: str,
+        step_request: str,
+        kernel_error: str = "",
+        previous_interaction_id: str | None = None,
+        deep: bool = False,
+    ) -> dict[str, Any]:
+        """Compile an informal/Fitch algebra step into Lean 4 using the Interactions API."""
+        if not self.configured:
+            raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
+        model = self.settings.model_deep if deep else self.settings.model_interactive
+        prompt = (
+            "You are a formal mathematics compiler translating an interactive Fitch proof step "
+            "into valid Lean 4 (v4.37, Core + MathWarsLib, NO Mathlib, NO sorry, NO native_decide).\n\n"
+            f"Theorem signature:\n`{theorem_signature}`\n\n"
+            f"Current tactic body:\n```lean\n{current_lean_body}\n```\n\n"
+            f"User's Fitch/algebra step intent:\n{step_request}\n"
+        )
+        if kernel_error:
+            prompt += f"\nLatest Lean 4 kernel diagnostic to fix:\n```\n{kernel_error}\n```\n"
+        prompt += "\nReturn clean, minimal Lean 4 tactic(s) that advance or close this step."
+
+        client = self._get_client()
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "input": prompt,
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": CompiledStepResponse.model_json_schema(),
+            },
+        }
+        if previous_interaction_id:
+            kwargs["previous_interaction_id"] = previous_interaction_id
+
+        interaction = _with_backoff(lambda: client.interactions.create(**kwargs))
+        parsed = CompiledStepResponse.model_validate_json(interaction.output_text)
+        return {
+            "interaction_id": getattr(interaction, "id", None),
+            "model": model,
+            **parsed.model_dump(),
+        }
+
+    def annotate_proof(
+        self,
+        *,
+        theorem_signature: str,
+        lean_body: str,
+    ) -> dict[str, Any]:
+        """Translate a verified Lean 4 proof into readable mathematical Fitch annotations."""
+        if not self.configured:
+            raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
+        client = self._get_client()
+        prompt = (
+            "Explain this kernel-verified Lean 4 proof line by line as clear Fitch-style mathematics.\n\n"
+            f"Theorem: `{theorem_signature}`\n```lean\n{lean_body}\n```"
+        )
+        interaction = _with_backoff(
+            lambda: client.interactions.create(
+                model=self.settings.model_interactive,
+                input=prompt,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": ProofAnnotationResponse.model_json_schema(),
+                },
+            )
+        )
+        parsed = ProofAnnotationResponse.model_validate_json(interaction.output_text)
+        return {
+            "interaction_id": getattr(interaction, "id", None),
+            "model": self.settings.model_interactive,
+            **parsed.model_dump(),
+        }
+
+    def generate_kata(self, *, topic_prompt: str) -> dict[str, Any]:
+        """Kata Studio: synthesize a brand-new Lean 4 challenge + reference proof via Interactions API."""
+        if not self.configured:
+            raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
+        client = self._get_client()
+        prompt = (
+            "Design a crisp, self-contained MathWars Kata in Lean 4 (v4.37) using ONLY Lean 4 Core "
+            "and `MathWarsLib` (available defs: `MathWars.sumTo`, `MathWars.sumOdds`, `MathWars.eulerPoly`, "
+            "`MathWars.int_sq_sub_sq`, `MathWars.int_add_sq`, `MathWars.int_sub_sq`, `MathWars.int_sq_nonneg`, "
+            "`MathWars.int_am_gm`, `MathWars.nat_even_sq`, `MathWars.nat_mul_succ_even`; tactics: "
+            "`intro`, `have`, `calc`, `omega`, `decide`, `simp`, `rw`, `induction`, `rcases`, `by_cases`, `exact`).\n"
+            "NO Mathlib imports, NO sorry, NO native_decide.\n"
+            f"User's Kata idea:\n{topic_prompt}\n"
+        )
+        interaction = _with_backoff(
+            lambda: client.interactions.create(
+                model=self.settings.model_deep,
+                input=prompt,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": GeneratedKataResponse.model_json_schema(),
+                },
+            )
+        )
+        parsed = GeneratedKataResponse.model_validate_json(interaction.output_text)
+        return {
+            "interaction_id": getattr(interaction, "id", None),
+            "model": self.settings.model_deep,
+            **parsed.model_dump(),
+        }
+
+    def score_proof_rubric(
+        self,
+        *,
+        theorem_signature: str,
+        lean_body: str,
+        commentary: str = "",
+    ) -> dict[str, Any]:
+        """Single forward-pass zero-output-token style & pedagogy scoring via Gemini Decisions API."""
+        if not self.configured:
+            return {
+                "source": "offline-fallback",
+                "pedagogical_clarity": 0.5,
+                "conciseness": 0.5,
+                "uses_blackbox_sledgehammer": 0.5,
+                "strategy_family": "mixed",
+            }
+        client = self._get_v1beta_client()
+        payload = (
+            f"Theorem: {theorem_signature}\n"
+            f"Lean 4 proof:\n{lean_body}\n"
+            + (f"Author notes:\n{commentary}\n" if commentary else "")
+        )
+        result = _with_backoff(
+            lambda: client.decisions.create(
+                model=self.settings.model_decision,
+                input=payload,
+                questions={
+                    "pedagogical_clarity": {
+                        "type": "score",
+                        "instructions": "How readable and instructive is this proof for a human mathematician?",
+                        "criteria": [
+                            "Opaque golfed one-liner or noisy tactic dump hard for humans to follow.",
+                            "Somewhat readable but skips intermediate algebraic or logical steps.",
+                            "Clear structured Fitch/calc derivation with well-named intermediate steps.",
+                            "Exceptionally clear, textbook-quality derivation revealing the core insight.",
+                        ],
+                    },
+                    "conciseness": {
+                        "type": "score",
+                        "instructions": "How concise and non-redundant is this proof?",
+                        "criteria": [
+                            "Verbose or repetitive with unnecessary detours.",
+                            "Moderately concise with minor extra steps.",
+                            "Tight and economical with every step doing real work.",
+                        ],
+                    },
+                    "uses_blackbox_sledgehammer": {
+                        "type": "noul",
+                        "instructions": "Does the proof primarily rely on a single opaque automation tactic instead of explicit steps?",
+                        "criteria": {
+                            "true_description": "Mostly solved by one automation call like omega/simp/decide with no intermediate insight.",
+                            "false_description": "Explicitly lays out logical or algebraic reasoning steps.",
+                        },
+                    },
+                    "strategy_family": {
+                        "type": "choice",
+                        "instructions": "Which proof style best describes this solution?",
+                        "criteria": {
+                            "algebraic_calc": "Explicit equational/inequality calculation chain or algebraic rewrite.",
+                            "automation_golf": "Minimal short tactic automation or term-golfing.",
+                            "constructive_fitch": "Explicit natural-deduction subproofs, case splits, or induction steps.",
+                            "counterexample": "Concrete witness refuting a false universal claim.",
+                        },
+                    },
+                },
+            )
+        )
+        answers = result.answers
+        clarity = float(answers["pedagogical_clarity"].score) / 3.0
+        concise = float(answers["conciseness"].score) / 2.0
+        sledge = float(answers["uses_blackbox_sledgehammer"].noul)
+        family = str(answers["strategy_family"].choice)
+        return {
+            "source": self.settings.model_decision,
+            "pedagogical_clarity": round(clarity, 4),
+            "conciseness": round(concise, 4),
+            "uses_blackbox_sledgehammer": round(sledge, 4),
+            "strategy_family": family,
+        }
+
+    def embed_proof_style(
+        self,
+        *,
+        lean_body: str,
+        fitch_summary: str = "",
+        commentary: str = "",
+        rubric: dict[str, Any] | None = None,
+        channel: str = "web",
+    ) -> tuple[np.ndarray, str]:
+        """Embed a proof + style profile into a 768-dim unit vector via `gemini-embedding-2`.
+
+        Uses symmetric clustering task prefix per Google's Embedding 2 guide (never `task_type`).
+        """
+        rubric_str = ""
+        if rubric:
+            rubric_str = (
+                f"clarity={rubric.get('pedagogical_clarity', 0.5):.2f} "
+                f"concise={rubric.get('conciseness', 0.5):.2f} "
+                f"sledge={rubric.get('uses_blackbox_sledgehammer', 0.5):.2f} "
+                f"family={rubric.get('strategy_family', 'mixed')} "
+            )
+        content = (
+            f"channel={channel} {rubric_str}\n"
+            f"fitch={fitch_summary[:600]}\n"
+            f"lean={lean_body[:1600]}\n"
+            f"notes={commentary[:400]}"
+        ).strip()
+
+        if not self.configured:
+            return deterministic_offline_embedding(content, dim=self.settings.embedding_dim), "offline-fallback"
+
+        from google.genai import types
+
+        client = self._get_client()
+        formatted = f"task: clustering | query: {content}"
+        res = _with_backoff(
+            lambda: client.models.embed_content(
+                model=self.settings.model_embedding,
+                contents=formatted,
+                config=types.EmbedContentConfig(output_dimensionality=self.settings.embedding_dim),
+            )
+        )
+        vals = np.asarray(res.embeddings[0].values, dtype=np.float64)
+        norm = float(np.linalg.norm(vals))
+        if norm > 1e-12:
+            vals = vals / norm
+        return vals, self.settings.model_embedding

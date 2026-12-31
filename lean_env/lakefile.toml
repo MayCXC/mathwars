@@ -1,0 +1,5 @@
+name = "mathwars_env"
+defaultTargets = ["MathWarsLib"]
+
+[[lean_lib]]
+name = "MathWarsLib"
