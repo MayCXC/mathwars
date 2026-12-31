@@ -7,8 +7,7 @@
 - Use the **Decisions API** (`client.decisions.create` with `http_options={"api_version": "v1beta"}`, `model="gemini-decision-2"`) for calibrated zero-output-token `noul` / `choice` / `score` evaluations.
 - Use `client.models.embed_content(model="gemini-embedding-2", config=types.EmbedContentConfig(output_dimensionality=768))` with prompt task prefixes (`task: clustering | query: ...`), never `task_type` on Embedding 2.
 - Never call deprecated models (`gemini-4-argon`, `gemini-2.5-*`, `gemini-1.5-*`).
-- Keep `GEMINI_API_KEY` strictly server-side (env var / Cloud Run Secret Manager). Never read `GOOGLE_API_KEY` (which in `~/.hermes/.env` belongs to a separate account) and never expose keys in Flutter web assets or commit secrets.
-- Always pin `CLOUDSDK_ACTIVE_CONFIG_NAME=mathwars` (`apatersong1@gmail.com`, project `mathwars-2027`) on every `gcloud` invocation so global `active_config` switches to `default` never cross-contaminate accounts; for local live Gemini testing, pull `GEMINI_API_KEY` in memory via `CLOUDSDK_ACTIVE_CONFIG_NAME=mathwars gcloud secrets versions access latest --secret=GEMINI_API_KEY --project=mathwars-2027`.
+- Keep `GEMINI_API_KEY` strictly server-side (env var / Cloud Run Secret Manager). Never expose keys in Flutter web assets or commit secrets.
 - Apply exponential backoff with jitter on HTTP 429 / 503.
 
 ## Architecture Invariants
