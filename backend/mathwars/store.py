@@ -34,6 +34,8 @@ from .ranking import (
 from .sequents import CURATED_SEQUENTS
 from .sheet import lean_to_sheet, merge_sheet_lattice, sheet_to_lean
 
+_CURATED_BY_ID = {spec.id: spec for spec in CURATED_SEQUENTS}
+
 
 class MathWarsStore:
     """Thread-safe persistence + Proof-DAG CRDT + RACE/RM3/MMR ranking service."""
@@ -72,7 +74,6 @@ class MathWarsStore:
             self._init_sqlite_schema()
 
         self._density_sketch = self._load_density_sketch()
-        self._ensure_curated_sequents()
 
     def _init_sqlite_schema(self) -> None:
         assert self._conn is not None
@@ -154,36 +155,31 @@ class MathWarsStore:
         )
         self._conn.commit()
 
-    def _ensure_curated_sequents(self) -> None:
-        existing_by_id = {s["id"]: s for s in self.list_sequents()}
-        for spec in CURATED_SEQUENTS:
-            fresh = spec.to_detail(solved=False)
-            cur = existing_by_id.get(spec.id)
-            if (
-                cur is None
-                or cur.get("starter_lean") != fresh.get("starter_lean")
-                or cur.get("theorem_signature") != fresh.get("theorem_signature")
-                or "lattice_summary" not in (cur.get("starter_sheet") or {})
-            ):
-                self.save_sequent(fresh)
-
-    # --- Sequents ---
+    # --- Sequents (Static Code Catalog `CURATED_SEQUENTS` + Runtime Custom Sequents in Store) ---
 
     def list_sequents(self, *, solver_id: str | None = None) -> list[dict[str, Any]]:
         solved_set = set(self.get_solver(solver_id)["solved_sequents"]) if solver_id else set()
+        docs: list[dict[str, Any]] = [spec.to_detail(solved=(spec.id in solved_set)) for spec in CURATED_SEQUENTS]
         if self.backend == "firestore":
-            docs = [d.to_dict() for d in self._fs_col("sequents").stream()]
+            custom_docs = [d.to_dict() for d in self._fs_col("sequents").stream()]
         else:
             assert self._conn is not None
             rows = self._conn.execute("SELECT payload_json FROM sequents ORDER BY created_at ASC").fetchall()
-            docs = [json.loads(r["payload_json"]) for r in rows]
-        for d in docs:
+            custom_docs = [json.loads(r["payload_json"]) for r in rows]
+        for d in custom_docs:
+            if d.get("id") in _CURATED_BY_ID:
+                continue
             d["solved"] = d["id"] in solved_set
+            docs.append(d)
         docs.sort(key=lambda s: (int(s.get("tier", 1)), s.get("theory", ""), s.get("id", "")))
         return docs
 
     def get_sequent(self, sequent_id: str, *, solver_id: str | None = None) -> dict[str, Any] | None:
-        if self.backend == "firestore":
+        solved_set = set(self.get_solver(solver_id)["solved_sequents"]) if solver_id else set()
+        curated_spec = _CURATED_BY_ID.get(sequent_id)
+        if curated_spec is not None:
+            data: dict[str, Any] | None = curated_spec.to_detail(solved=(sequent_id in solved_set))
+        elif self.backend == "firestore":
             doc = self._fs_col("sequents").document(sequent_id).get()
             data = doc.to_dict() if doc.exists else None
         else:
@@ -197,12 +193,16 @@ class MathWarsStore:
 
             data = {**data, "starter_sheet": Sheet.from_dict(data["starter_sheet"]).to_dict()}
         if solver_id:
-            data["solved"] = sequent_id in set(self.get_solver(solver_id)["solved_sequents"])
+            data["solved"] = sequent_id in solved_set
         root_node = self.ensure_root_proof_node(data)
         data["root_state_id"] = root_node["state_id"]
         return data
 
     def save_sequent(self, seq_dict: dict[str, Any]) -> dict[str, Any]:
+        """Persist a runtime user/Gemini-authored custom Sequent (curated Sequents live in code)."""
+        if seq_dict.get("id") in _CURATED_BY_ID:
+            self.ensure_root_proof_node(seq_dict)
+            return seq_dict
         with self._lock:
             now = time.time()
             if self.backend == "firestore":

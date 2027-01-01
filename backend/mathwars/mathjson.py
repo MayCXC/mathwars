@@ -813,7 +813,11 @@ def mathjson_to_lean(node: MathJson, parent_prec: int = 0) -> str:
             f"{mathjson_to_lean(args[0], prec)} / {mathjson_to_lean(args[1], prec + 1)}", prec, parent_prec
         )
     if head == "Power" and len(args) == 2:
-        # Prefer explicit `a * a` on integer/natural squares when exponent is literal 2? Keep `^ 2` or `*`:
+        exp_u, _ = unwrap_mathjson(args[1])
+        if exp_u == 2:
+            mul_prec = _PREC["Multiply"]
+            b_str = mathjson_to_lean(args[0], mul_prec)
+            return _paren_if(f"{b_str} * {b_str}", mul_prec, parent_prec)
         return _paren_if(
             f"{mathjson_to_lean(args[0], prec)} ^ {mathjson_to_lean(args[1], prec + 1)}", prec, parent_prec
         )
@@ -843,7 +847,15 @@ def mathjson_to_lean(node: MathJson, parent_prec: int = 0) -> str:
     }
     if head in infix_lean and len(args) >= 2:
         sep = infix_lean[head]
-        rendered = sep.join(mathjson_to_lean(a, prec) for a in args)
+        parts: list[str] = []
+        for idx, a in enumerate(args):
+            child_prec = (
+                (prec + 1 if idx == 0 else prec)
+                if head == "Implies"
+                else ((prec + 1 if idx > 0 else prec) if head == "Subtract" else prec)
+            )
+            parts.append(mathjson_to_lean(a, child_prec))
+        rendered = sep.join(parts)
         return _paren_if(rendered, prec, parent_prec)
     if head in ("ForAll", "Exists") and len(args) == 2:
         q = "∀ " if head == "ForAll" else "∃ "

@@ -19,7 +19,13 @@ import {
   type InlineRowEditTarget,
   type LiveRowProbeFeedback,
 } from "./FitchStage";
-import { computeRuleApplications, isCellOpenHole } from "./mathEngine";
+import {
+  computeRootConnectiveAction,
+  computeRuleApplications,
+  isCellOpenHole,
+  mathJsonToFormula,
+  unwrapMathJson,
+} from "./mathEngine";
 import type {
   ProofNode,
   SequentDetail,
@@ -73,54 +79,217 @@ function theoremSignatureToLatex(sig: string): string {
     .replace(/\*/g, "\\cdot ");
 }
 
+const _BARE_TACTIC_WORDS = new Set([
+  "omega",
+  "grind",
+  "decide",
+  "rfl",
+  "trivial",
+  "assumption",
+  "linarith",
+  "ring",
+  "simp",
+  "contradiction",
+  "constructor",
+  "left",
+  "right",
+  "exact?",
+  "apply?",
+  "simp?",
+]);
+
+const _TACTIC_PREFIXES = [
+  "exact ",
+  "apply ",
+  "rw ",
+  "simp ",
+  "refine ",
+  "rcases ",
+  "cases ",
+  "intro ",
+  "by_contra",
+  "by_cases ",
+  "induction ",
+];
+
+const _FITCH_RULES = new Set([
+  "→e",
+  "->e",
+  "mp",
+  "→i",
+  "->i",
+  "∧i",
+  "/\\i",
+  "∧e1",
+  "∧el",
+  "∧e2",
+  "∧er",
+  "∨i1",
+  "∨il",
+  "∨i2",
+  "∨ir",
+  "¬e",
+  "~e",
+  "¬i",
+  "~i",
+  "⊥e",
+  "reit",
+  "reiterate",
+  "exact",
+  "have",
+]);
+
+function parseJustificationSpec(citeRaw: string): {
+  rule: string;
+  refs: string[];
+  tactic: string;
+} {
+  const cite = citeRaw.trim();
+  if (!cite || cite === "?" || cite.toLowerCase() === "sorry") {
+    return { rule: "?", refs: [], tactic: "sorry" };
+  }
+  if (cite.includes(":")) {
+    const idx = cite.indexOf(":");
+    const r = cite.slice(0, idx).trim() || "Have";
+    const t = cite.slice(idx + 1).trim();
+    return { rule: r, refs: [], tactic: t };
+  }
+  const low = cite.toLowerCase();
+  if (_BARE_TACTIC_WORDS.has(low)) {
+    const prettyRule = cite.endsWith("?") ? cite : cite[0].toUpperCase() + cite.slice(1);
+    return { rule: prettyRule, refs: [], tactic: low };
+  }
+  if (_TACTIC_PREFIXES.some((p) => low.startsWith(p)) || cite.includes(";")) {
+    const headWord = cite.split(/\s+/)[0] || "Tactic";
+    const prettyRule = headWord[0].toUpperCase() + headWord.slice(1);
+    return { rule: prettyRule, refs: [], tactic: cite };
+  }
+  const parts = cite.split(/\s+/);
+  const head = parts[0] || "Have";
+  if (parts.length > 1) {
+    const refs = parts
+      .slice(1)
+      .join(" ")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return { rule: head, refs, tactic: "" };
+  }
+  return { rule: head, refs: [], tactic: "" };
+}
+
+function looksLikeJustificationOnly(s: string, inScopeLabels: Set<string>): boolean {
+  const low = s.toLowerCase();
+  if (_BARE_TACTIC_WORDS.has(low)) return true;
+  if (_TACTIC_PREFIXES.some((p) => low.startsWith(p))) return true;
+  const firstWord = low.split(/\s+/)[0] ?? "";
+  if (_FITCH_RULES.has(firstWord)) return true;
+  // Bare comma-separated in-scope hypothesis labels, e.g. `hpq, hp`
+  const toks = s.split(",").map((x) => x.trim()).filter(Boolean);
+  if (toks.length >= 1 && toks.every((t) => inScopeLabels.has(t))) return true;
+  return false;
+}
+
+class StageErrorBoundary extends React.Component<
+  { resetKey: string; children: React.ReactNode },
+  { errorMsg: string }
+> {
+  constructor(props: { resetKey: string; children: React.ReactNode }) {
+    super(props);
+    this.state = { errorMsg: "" };
+  }
+
+  static getDerivedStateFromError(err: unknown) {
+    return { errorMsg: err instanceof Error ? err.message : String(err) };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.errorMsg) {
+      this.setState({ errorMsg: "" });
+    }
+  }
+
+  render() {
+    if (this.state.errorMsg) {
+      return (
+        <div style={{ padding: "0.75rem 0", color: "var(--ink-refuted)", fontSize: "0.92rem" }}>
+          Stage render error: {this.state.errorMsg}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function parseInlineLineInput(
   raw: string,
   defaultDepth: number,
+  existingCell?: SheetCell | null,
+  inScopeLabels: Set<string> = new Set(),
 ): Partial<SheetCell> & { rawLean?: string } {
   const trimmed = raw.trim();
   if (
-    trimmed.startsWith("induction ") ||
-    trimmed.startsWith("rcases ") ||
-    trimmed.startsWith("by_cases ") ||
-    trimmed.startsWith("refine ") ||
-    trimmed.includes("\n")
+    !existingCell &&
+    (trimmed.startsWith("induction ") ||
+      trimmed.startsWith("rcases ") ||
+      trimmed.startsWith("by_cases ") ||
+      trimmed.startsWith("refine ") ||
+      trimmed.includes("\n"))
   ) {
     return { rawLean: trimmed };
   }
+
+  // When justifying/editing an existing row, bare tactics or Fitch citations (`omega`, `exact ...`, `→E hpq, hp`, `hpq, hp`)
+  // update the row's justification WITHOUT overwriting its formula, role, or label!
+  if (existingCell) {
+    const unwrapBracket =
+      trimmed.startsWith("[") && trimmed.endsWith("]")
+        ? trimmed.slice(1, -1).trim()
+        : trimmed;
+    if (looksLikeJustificationOnly(unwrapBracket, inScopeLabels)) {
+      const toks = unwrapBracket.split(",").map((x) => x.trim()).filter(Boolean);
+      const j =
+        toks.length >= 1 && toks.every((t) => inScopeLabels.has(t))
+          ? { rule: toks.length >= 2 ? "→E" : "Exact", refs: toks, tactic: `exact ${toks.join(" ")}` }
+          : parseJustificationSpec(unwrapBracket);
+      return {
+        depth: defaultDepth,
+        role: existingCell.role,
+        label: existingCell.label,
+        formula: existingCell.formula,
+        rule: j.rule,
+        refs: j.refs,
+        tactic: j.tactic,
+      };
+    }
+  }
+
   const mAssume = trimmed.match(/^(?:assume|hyp)\s+(?:([A-Za-z_][A-Za-z0-9_']*)\s*:\s*)?(.+)$/i);
   if (mAssume) {
     return {
       depth: Math.max(1, defaultDepth),
       role: "hypothesis",
-      label: mAssume[1] ?? "",
+      label: mAssume[1] ?? existingCell?.label ?? "h",
       formula: mAssume[2].trim(),
       rule: "Hypothesis",
+      refs: [],
+      tactic: "",
     };
   }
+
   let body = trimmed;
-  let rule = "Have";
-  let refs: string[] = [];
-  let tactic = "";
+  let hasExplicitCite = false;
+  let just = {
+    rule: existingCell ? existingCell.rule : "?",
+    refs: existingCell ? existingCell.refs : ([] as string[]),
+    tactic: existingCell ? existingCell.tactic : "sorry",
+  };
+
   const mCite = trimmed.match(/^(.+?)\s*\[([^\]]*)\]?\s*$/);
   if (mCite) {
     body = mCite[1].trim();
-    const cite = mCite[2].trim();
-    if (cite.includes(":")) {
-      const [r, t] = cite.split(":", 2);
-      rule = r.trim() || "Have";
-      tactic = t.trim();
-    } else {
-      const parts = cite.split(/\s+/);
-      rule = parts[0] || "Have";
-      if (parts.length > 1) {
-        refs = parts
-          .slice(1)
-          .join(" ")
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-      }
-    }
+    hasExplicitCite = true;
+    just = parseJustificationSpec(mCite[2]);
   }
 
   const mLet = body.match(/^([A-Za-z_][A-Za-z0-9_']*)\s*:=\s*(.+)$/);
@@ -131,29 +300,47 @@ function parseInlineLineInput(
       label: mLet[1],
       formula: mLet[2].trim(),
       rule: "Let",
-      tactic: tactic || "rfl",
+      refs: [],
+      tactic: hasExplicitCite && just.tactic ? just.tactic : "rfl",
     };
   }
+
+  const preservedRole = existingCell?.role === "goal" ? "goal" : "claim";
   const mClaim = body.match(/^([A-Za-z_][A-Za-z0-9_']*)\s*:\s*(.+)$/);
-  if (mClaim) {
+  if (mClaim && preservedRole !== "goal") {
     return {
       depth: defaultDepth,
       role: "claim",
       label: mClaim[1],
       formula: mClaim[2].trim(),
-      rule,
-      refs,
-      tactic,
+      rule: just.rule,
+      refs: just.refs,
+      tactic: just.tactic,
     };
   }
+
+  // If the user typed a bare tactic in `+ add step` (e.g. `omega` or `exact MathWars.int_am_gm a b`), target the open goal!
+  if (!existingCell && !hasExplicitCite && looksLikeJustificationOnly(body, inScopeLabels)) {
+    const j = parseJustificationSpec(body);
+    return {
+      depth: defaultDepth,
+      role: "goal",
+      label: "",
+      formula: "",
+      rule: j.rule,
+      refs: j.refs,
+      tactic: j.tactic,
+    };
+  }
+
   return {
     depth: defaultDepth,
-    role: "claim",
-    label: "",
+    role: preservedRole,
+    label: existingCell?.label ?? "",
     formula: body,
-    rule,
-    refs,
-    tactic,
+    rule: just.rule,
+    refs: just.refs,
+    tactic: just.tactic,
   };
 }
 
@@ -348,10 +535,15 @@ export function App() {
       signal: AbortSignal,
     ): Promise<Omit<LiveRowProbeFeedback, "busy"> | null> => {
       if (!activeSequent || !activeNode) return null;
-      const parsed = parseInlineLineInput(rawText, curDepth);
+      const curCells = activeNode.sheet.cells;
+      const existingCell =
+        target.mode === "edit" && target.cellId
+          ? curCells.find((c) => c.id === target.cellId) ?? null
+          : null;
+      const inScopeLabels = new Set(curCells.map((c) => c.label).filter(Boolean));
+      const parsed = parseInlineLineInput(rawText, curDepth, existingCell, inScopeLabels);
       if (parsed.rawLean) return null;
 
-      const curCells = activeNode.sheet.cells;
       let focusId = target.cellId || "probe_draft";
       let draftCells: SheetCell[];
 
@@ -363,10 +555,24 @@ export function App() {
                 depth: parsed.depth ?? curDepth,
                 role: parsed.role ?? c.role,
                 label: parsed.label ?? c.label,
-                formula: parsed.formula ?? c.formula,
+                formula: parsed.formula || c.formula,
                 rule: parsed.rule ?? c.rule,
                 refs: parsed.refs ?? c.refs,
                 tactic: parsed.tactic ?? c.tactic,
+              }
+            : c,
+        );
+      } else if (parsed.role === "goal" && !parsed.formula) {
+        const openGoal = curCells.find((c) => isCellOpenHole(c));
+        if (!openGoal) return null;
+        focusId = openGoal.id;
+        draftCells = curCells.map((c) =>
+          c.id === openGoal.id
+            ? {
+                ...c,
+                rule: parsed.rule ?? "Have",
+                refs: parsed.refs ?? [],
+                tactic: parsed.tactic ?? "",
               }
             : c,
         );
@@ -379,13 +585,13 @@ export function App() {
           formula: parsed.formula ?? "",
           math_json: "Nothing",
           latex: "",
-          rule: parsed.rule ?? "Have",
+          rule: parsed.rule ?? "?",
           refs: parsed.refs ?? [],
-          tactic: parsed.tactic ?? "",
+          tactic: parsed.tactic ?? "sorry",
           plotted: false,
           plot_color: "",
           domain: null,
-          hole_kind: "filled",
+          hole_kind: "empty_hole",
           lattice: "indeterminate",
           lattice_label: "Indeterminate",
           proved_bit: false,
@@ -443,37 +649,46 @@ export function App() {
       setEditingTarget(null);
       if (!trimmed) return;
 
-      const parsed = parseInlineLineInput(trimmed, finalDepth);
+      const curCells = activeNode.sheet.cells;
+      const existingCell =
+        target.mode === "edit" && target.cellId
+          ? curCells.find((c) => c.id === target.cellId) ?? null
+          : null;
+      const inScopeLabels = new Set(curCells.map((c) => c.label).filter(Boolean));
+      const parsed = parseInlineLineInput(trimmed, finalDepth, existingCell, inScopeLabels);
       if (parsed.rawLean) {
         void dispatchDagOp(["@lean", parsed.rawLean]);
         return;
       }
 
-      if (target.mode === "edit" && target.cellId) {
+      if (target.mode === "edit" && target.cellId && existingCell) {
         void dispatchDagOp([
           "@edit",
           target.cellId,
           {
-            depth: parsed.depth,
-            role: parsed.role,
-            label: parsed.label,
-            formula: parsed.formula,
-            rule: parsed.rule,
-            refs: parsed.refs,
-            tactic: parsed.tactic,
+            depth: parsed.depth ?? existingCell.depth,
+            role: parsed.role ?? existingCell.role,
+            label: parsed.label ?? existingCell.label,
+            formula: parsed.formula || existingCell.formula,
+            rule: parsed.rule ?? existingCell.rule,
+            refs: parsed.refs ?? existingCell.refs,
+            tactic: parsed.tactic ?? existingCell.tactic,
           },
         ]);
         return;
       }
 
-      const curCells = activeNode.sheet.cells;
       const openGoal = curCells.find((c) => isCellOpenHole(c));
-      if (openGoal && parsed.formula === openGoal.formula && parsed.rule && parsed.rule !== "?") {
+      if (
+        openGoal &&
+        ((parsed.role === "goal" && !parsed.formula) ||
+          (parsed.formula === openGoal.formula && parsed.rule && parsed.rule !== "?"))
+      ) {
         void dispatchDagOp([
           "@edit",
           openGoal.id,
           {
-            rule: parsed.rule,
+            rule: parsed.rule ?? "Have",
             refs: parsed.refs ?? [],
             tactic: parsed.tactic ?? "",
           },
@@ -481,18 +696,75 @@ export function App() {
         return;
       }
 
+      const nextIdx = curCells.filter((c) => c.role !== "domain").length;
+      const goalIdx = curCells.findIndex((c) => isCellOpenHole(c));
+
+      // Opening a subordinate Fitch bar (`assume h : A`): peel `⊢ A → B` into `| h : A` + `| ⊢ B`
+      // (or `⊢ ¬A` into `| h : A` + `| ⊢ False`), matching `computeRootConnectiveAction`!
+      if (parsed.role === "hypothesis" && goalIdx >= 0) {
+        const gCell = curCells[goalIdx];
+        const gu = unwrapMathJson(gCell.math_json);
+        const subDepth = Math.max(1, parsed.depth ?? gCell.depth + 1);
+        const hypCell: Partial<SheetCell> = {
+          id: `h${curCells.length + 1}`,
+          depth: subDepth,
+          role: "hypothesis",
+          label: parsed.label || `h${nextIdx}`,
+          formula: parsed.formula ?? "",
+          rule: "Hypothesis",
+          refs: [],
+          tactic: "",
+          plotted: true,
+        };
+        if (Array.isArray(gu) && unwrapMathJson(gu[0]) === "Implies" && gu.length === 3) {
+          const antFormula = mathJsonToFormula(gu[1]);
+          if ((parsed.formula ?? "").replace(/\s+/g, "") === antFormula.replace(/\s+/g, "")) {
+            const peeledGoal: SheetCell = {
+              ...gCell,
+              depth: subDepth,
+              formula: mathJsonToFormula(gu[2]),
+              math_json: gu[2],
+              rule: "?",
+              tactic: "sorry",
+            };
+            void dispatchDagOp([
+              "@sheet",
+              [...curCells.slice(0, goalIdx), hypCell, peeledGoal, ...curCells.slice(goalIdx + 1)],
+            ]);
+            return;
+          }
+        }
+        if (Array.isArray(gu) && unwrapMathJson(gu[0]) === "Not" && gu.length === 2) {
+          const innerFormula = mathJsonToFormula(gu[1]);
+          if ((parsed.formula ?? "").replace(/\s+/g, "") === innerFormula.replace(/\s+/g, "")) {
+            const botGoal: SheetCell = {
+              ...gCell,
+              depth: subDepth,
+              formula: "False",
+              math_json: "False",
+              rule: "?",
+              tactic: "sorry",
+            };
+            void dispatchDagOp([
+              "@sheet",
+              [...curCells.slice(0, goalIdx), hypCell, botGoal, ...curCells.slice(goalIdx + 1)],
+            ]);
+            return;
+          }
+        }
+      }
+
       const newCell: Partial<SheetCell> = {
         id: `c${curCells.length + 1}`,
         depth: parsed.depth ?? finalDepth,
         role: parsed.role ?? "claim",
-        label: parsed.label || `h${curCells.length}`,
+        label: parsed.label || `h${nextIdx}`,
         formula: parsed.formula ?? "",
-        rule: parsed.rule ?? "Have",
+        rule: parsed.rule ?? "?",
         refs: parsed.refs ?? [],
-        tactic: parsed.tactic ?? "",
+        tactic: parsed.tactic ?? "sorry",
         plotted: true,
       };
-      const goalIdx = curCells.findIndex((c) => isCellOpenHole(c));
       const updated =
         goalIdx >= 0
           ? [...curCells.slice(0, goalIdx), newCell, ...curCells.slice(goalIdx)]
@@ -709,24 +981,26 @@ export function App() {
               </div>
             )}
 
-            <FitchStage
-              key={activeSequent.id}
-              cells={optimisticCells ?? activeNode.sheet.cells}
-              diagnostics={activeNode.verification?.diagnostics ?? []}
-              darkMode={darkMode}
-              searchingHole={searchingHole}
-              probedWitness={witness}
-              editingTarget={editingTarget}
-              onStartEditRow={setEditingTarget}
-              onProbeEditRow={handleProbeEditRow}
-              onCommitEditRow={handleCommitEditRow}
-              onTogglePlot={handleTogglePlot}
-              onCommitCells={handleCommitCells}
-              onSearchHole={(cell) => void handleSearchHole(cell)}
-            />
+            <StageErrorBoundary resetKey={`${activeSequent.id}:${activeNode.state_id}`}>
+              <FitchStage
+                key={activeSequent.id}
+                cells={optimisticCells ?? activeNode.sheet.cells}
+                diagnostics={activeNode.verification?.diagnostics ?? []}
+                darkMode={darkMode}
+                searchingHole={searchingHole}
+                probedWitness={witness}
+                editingTarget={editingTarget}
+                onStartEditRow={setEditingTarget}
+                onProbeEditRow={handleProbeEditRow}
+                onCommitEditRow={handleCommitEditRow}
+                onTogglePlot={handleTogglePlot}
+                onCommitCells={handleCommitCells}
+                onSearchHole={(cell) => void handleSearchHole(cell)}
+              />
+            </StageErrorBoundary>
 
             {!editingTarget && (
-              <div style={{ marginTop: "0.35rem" }}>
+              <div style={{ marginTop: "0.35rem", display: "flex", gap: "1.15rem", alignItems: "baseline" }}>
                 <button
                   type="button"
                   className="quiet-action"
@@ -737,11 +1011,58 @@ export function App() {
                       mode: "append",
                       depth: openGoal ? openGoal.depth : 0,
                       initialText: "",
+                      placeholder:
+                        "claim or tactic (e.g. h1 : 0 <= (a - b)^2,  0 <= (a - b)^2 [exact ...],  or omega)",
                     });
                   }}
                 >
                   + add step
                 </button>
+                <button
+                  type="button"
+                  className="quiet-action"
+                  onClick={() => {
+                    const cellsNow = optimisticCells ?? activeNode.sheet.cells;
+                    const goalIdx = cellsNow.findIndex((c) => isCellOpenHole(c));
+                    if (goalIdx >= 0) {
+                      const gu = unwrapMathJson(cellsNow[goalIdx].math_json);
+                      if (
+                        Array.isArray(gu) &&
+                        (unwrapMathJson(gu[0]) === "Implies" || unwrapMathJson(gu[0]) === "Not")
+                      ) {
+                        const act = computeRootConnectiveAction(cellsNow, goalIdx, witness);
+                        if (act) {
+                          handleCommitCells(act.nextCells);
+                          return;
+                        }
+                      }
+                    }
+                    const openGoal = goalIdx >= 0 ? cellsNow[goalIdx] : undefined;
+                    const nextDepth = Math.min(5, (openGoal ? openGoal.depth : 0) + 1);
+                    setEditingTarget({
+                      cellId: "",
+                      mode: "append",
+                      depth: nextDepth,
+                      initialText: "assume h : ",
+                      placeholder: "assume h : P  (opens subordinate Fitch bar)",
+                    });
+                  }}
+                >
+                  + assume
+                </button>
+                {activeNode.sheet.cells.some((c) => isCellOpenHole(c)) && (
+                  <button
+                    type="button"
+                    className="quiet-action"
+                    disabled={searchingHole}
+                    onClick={() => {
+                      const openHole = activeNode.sheet.cells.find((c) => isCellOpenHole(c));
+                      if (openHole) void handleSearchHole(openHole);
+                    }}
+                  >
+                    {searchingHole ? "searching…" : "auto-step"}
+                  </button>
+                )}
               </div>
             )}
 
@@ -825,17 +1146,19 @@ export function App() {
       <aside className="margin-column">
         {activeSequent && activeNode && (
           <>
-            <DomainFigure
-              key={activeSequent.id}
-              sheet={{
-                ...activeNode.sheet,
-                cells: optimisticCells ?? activeNode.sheet.cells,
-              }}
-              fallbackExpression={activeSequent.repl_expression}
-              witness={witness}
-              onWitnessChange={setWitness}
-              darkMode={darkMode}
-            />
+            <StageErrorBoundary resetKey={`fig:${activeSequent.id}:${activeNode.state_id}`}>
+              <DomainFigure
+                key={activeSequent.id}
+                sheet={{
+                  ...activeNode.sheet,
+                  cells: optimisticCells ?? activeNode.sheet.cells,
+                }}
+                fallbackExpression={activeSequent.repl_expression}
+                witness={witness}
+                onWitnessChange={setWitness}
+                darkMode={darkMode}
+              />
+            </StageErrorBoundary>
 
             {activeNode.verification?.verified && (
               <div className="margin-section">

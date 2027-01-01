@@ -141,44 +141,83 @@ export function layoutMathBox(
   const isTarget = ctx.highlightedIds.has(nodeId);
   const dragFn = ctx.getDragSpec?.(nodeId, path, rawNode);
 
+  const head = Array.isArray(u) && u.length > 0 ? String(unwrapMathJson(u[0])) : "";
+  const myPrec = head ? (PREC_SVG[head] ?? 90) : 100;
+  const needParens = Array.isArray(u) && u.length > 0 && myPrec < parentPrec;
+
   const wrapGroup = (
     innerW: number,
     asc: number,
     desc: number,
-    drawChildren: () => Svgx[],
-  ): MathBox => ({
-    w: innerW,
-    asc,
-    desc,
-    draw: (x: number, y: number) => (
-      <g
-        id={nodeId}
-        transform={translate(x, y)}
-        dragologyOnDrag={dragFn}
-        dragologyZIndex={ctx.draggedId === nodeId ? "/2" : undefined}
-        style={dragFn ? { cursor: "grab" } : undefined}
-      >
-        <rect
-          x={-2}
-          y={-asc - 1}
-          width={innerW + 4}
-          height={asc + desc + 2}
-          rx={3}
-          fill={isTarget ? ctx.linkWashColor : "transparent"}
-          pointerEvents={dragFn || isTarget ? "all" : "none"}
-        />
-        {drawChildren()}
-      </g>
-    ),
-  });
+    drawChildren: (offsetX: number) => Svgx[],
+    withParens = false,
+  ): MathBox => {
+    const pm = withParens ? measureGlyph("(", fs, false) : null;
+    const offsetX = pm ? pm.w + 2 : 0;
+    const totalW = pm ? pm.w + 2 + innerW + 2 + pm.w : innerW;
+    const totalAsc = pm ? Math.max(asc, pm.asc) : asc;
+    const totalDesc = pm ? Math.max(desc, pm.desc) : desc;
+    return {
+      w: totalW,
+      asc: totalAsc,
+      desc: totalDesc,
+      draw: (x: number, y: number) => (
+        <g
+          id={nodeId}
+          transform={translate(x, y)}
+          dragologyOnDrag={dragFn}
+          dragologyZIndex={ctx.draggedId === nodeId ? "/2" : undefined}
+          style={dragFn ? { cursor: "grab" } : undefined}
+        >
+          <rect
+            dragologyKey="hit-bg"
+            x={-2}
+            y={-totalAsc - 1}
+            width={totalW + 4}
+            height={totalAsc + totalDesc + 2}
+            rx={3}
+            fill={isTarget ? ctx.linkWashColor : "transparent"}
+            pointerEvents={dragFn || isTarget ? "all" : "none"}
+          />
+          {pm && (
+            <text
+              dragologyKey="lp"
+              x={0}
+              y={0}
+              fontSize={fs}
+              fontFamily='"STIX Two Math", serif'
+              fill={ctx.mutedColor}
+              pointerEvents="none"
+            >
+              (
+            </text>
+          )}
+          {drawChildren(offsetX)}
+          {pm && (
+            <text
+              dragologyKey="rp"
+              x={offsetX + innerW + 2}
+              y={0}
+              fontSize={fs}
+              fontFamily='"STIX Two Math", serif'
+              fill={ctx.mutedColor}
+              pointerEvents="none"
+            >
+              )
+            </text>
+          )}
+        </g>
+      ),
+    };
+  };
 
   if (typeof u === "number") {
     const label = u < 0 ? `−${Math.abs(u)}` : String(u);
     const m = measureGlyph(label, fs, false);
-    return wrapGroup(m.w, m.asc, m.desc, () => [
+    return wrapGroup(m.w, m.asc, m.desc, (ox) => [
       <text
         dragologyKey="num"
-        x={0}
+        x={ox}
         y={0}
         fontSize={fs}
         fontFamily='"STIX Two Math", "STIX Two Text", serif'
@@ -194,10 +233,10 @@ export function layoutMathBox(
     const mapped = CONST_GLYPH[u] ?? u;
     const italic = !(u in CONST_GLYPH) && isSingleItalicVar(mapped);
     const m = measureGlyph(mapped, fs, italic);
-    return wrapGroup(m.w, m.asc, m.desc, () => [
+    return wrapGroup(m.w, m.asc, m.desc, (ox) => [
       <text
         dragologyKey="sym"
-        x={0}
+        x={ox}
         y={0}
         fontSize={fs}
         fontStyle={italic ? "italic" : "normal"}
@@ -214,50 +253,7 @@ export function layoutMathBox(
     return wrapGroup(4, fs * 0.6, fs * 0.2, () => []);
   }
 
-  const head = String(unwrapMathJson(u[0]));
   const args = u.slice(1);
-  const myPrec = PREC_SVG[head] ?? 90;
-  const needParens = myPrec < parentPrec;
-
-  const withOptionalParens = (coreBox: MathBox): MathBox => {
-    if (!needParens) return coreBox;
-    const pm = measureGlyph("(", fs, false);
-    const totalW = pm.w + 2 + coreBox.w + 2 + pm.w;
-    const asc = Math.max(coreBox.asc, pm.asc);
-    const desc = Math.max(coreBox.desc, pm.desc);
-    return {
-      w: totalW,
-      asc,
-      desc,
-      draw: (x, y) => (
-        <g dragologyKey="parens" transform={translate(x, y)}>
-          <text
-            dragologyKey="lp"
-            x={0}
-            y={0}
-            fontSize={fs}
-            fontFamily='"STIX Two Math", serif'
-            fill={ctx.mutedColor}
-            pointerEvents="none"
-          >
-            (
-          </text>
-          {coreBox.draw(pm.w + 2, 0)}
-          <text
-            dragologyKey="rp"
-            x={pm.w + 2 + coreBox.w + 2}
-            y={0}
-            fontSize={fs}
-            fontFamily='"STIX Two Math", serif'
-            fill={ctx.mutedColor}
-            pointerEvents="none"
-          >
-            )
-          </text>
-        </g>
-      ),
-    };
-  };
 
   if ((head === "Divide" || head === "Rational") && args.length === 2) {
     const childCtx = { ...ctx, fontSize: fs * 0.92 };
@@ -271,20 +267,26 @@ export function layoutMathBox(
     const botY = barY + gap + bot.asc;
     const asc = -topY + top.asc;
     const desc = botY + bot.desc;
-    return wrapGroup(barW + 4, asc, desc, () => [
-      <line
-        dragologyKey="bar"
-        x1={2}
-        y1={barY}
-        x2={2 + barW}
-        y2={barY}
-        stroke={ctx.inkColor}
-        strokeWidth={1.15}
-        pointerEvents="none"
-      />,
-      top.draw(2 + (barW - top.w) / 2, topY),
-      bot.draw(2 + (barW - bot.w) / 2, botY),
-    ]);
+    return wrapGroup(
+      barW + 4,
+      asc,
+      desc,
+      (ox) => [
+        <line
+          dragologyKey="bar"
+          x1={ox + 2}
+          y1={barY}
+          x2={ox + 2 + barW}
+          y2={barY}
+          stroke={ctx.inkColor}
+          strokeWidth={1.15}
+          pointerEvents="none"
+        />,
+        top.draw(ox + 2 + (barW - top.w) / 2, topY),
+        bot.draw(ox + 2 + (barW - bot.w) / 2, botY),
+      ],
+      needParens,
+    );
   }
 
   if (head === "Power" && args.length === 2) {
@@ -294,11 +296,12 @@ export function layoutMathBox(
     const expY = -Math.max(fs * 0.42, base.asc - exp.desc * 0.6);
     const totalW = base.w + 1.5 + exp.w;
     const asc = Math.max(base.asc, -expY + exp.asc);
-    return withOptionalParens(
-      wrapGroup(totalW, asc, base.desc, () => [
-        base.draw(0, 0),
-        exp.draw(base.w + 1.5, expY),
-      ]),
+    return wrapGroup(
+      totalW,
+      asc,
+      base.desc,
+      (ox) => [base.draw(ox, 0), exp.draw(ox + base.w + 1.5, expY)],
+      needParens,
     );
   }
 
@@ -308,17 +311,23 @@ export function layoutMathBox(
     const padTop = fs * 0.16;
     const asc = inner.asc + padTop + 2;
     const totalW = radW + inner.w + 3;
-    return wrapGroup(totalW, asc, inner.desc, () => [
-      <path
-        dragologyKey="rad"
-        d={`M 0 ${-asc * 0.35} L ${radW * 0.38} ${inner.desc * 0.5} L ${radW * 0.85} ${-asc + 1} L ${totalW} ${-asc + 1}`}
-        fill="none"
-        stroke={ctx.inkColor}
-        strokeWidth={1.15}
-        pointerEvents="none"
-      />,
-      inner.draw(radW, 0),
-    ]);
+    return wrapGroup(
+      totalW,
+      asc,
+      inner.desc,
+      (ox) => [
+        <path
+          dragologyKey="rad"
+          d={`M ${ox} ${-asc * 0.35} L ${ox + radW * 0.38} ${inner.desc * 0.5} L ${ox + radW * 0.85} ${-asc + 1} L ${ox + totalW} ${-asc + 1}`}
+          fill="none"
+          stroke={ctx.inkColor}
+          strokeWidth={1.15}
+          pointerEvents="none"
+        />,
+        inner.draw(ox + radW, 0),
+      ],
+      needParens,
+    );
   }
 
   if ((head === "Negate" || head === "Not") && args.length === 1) {
@@ -330,10 +339,14 @@ export function layoutMathBox(
     const totalW = gm.w + gap + inner.w;
     const asc = Math.max(gm.asc, inner.asc);
     const desc = Math.max(gm.desc, inner.desc);
-    return withOptionalParens(
-      wrapGroup(totalW, asc, desc, () => [
+    return wrapGroup(
+      totalW,
+      asc,
+      desc,
+      (ox) => [
         <g
           dragologyKey="op"
+          transform={translate(ox, 0)}
           onClick={
             clickableRoot
               ? (e) => {
@@ -364,8 +377,9 @@ export function layoutMathBox(
             {glyph}
           </text>
         </g>,
-        inner.draw(gm.w + gap, 0),
-      ]),
+        inner.draw(ox + gm.w + gap, 0),
+      ],
+      needParens,
     );
   }
 
@@ -382,10 +396,14 @@ export function layoutMathBox(
     const totalW = x3 + body.w;
     const asc = Math.max(qm.asc, binder.asc, body.asc);
     const desc = Math.max(qm.desc, binder.desc, body.desc);
-    return withOptionalParens(
-      wrapGroup(totalW, asc, desc, () => [
+    return wrapGroup(
+      totalW,
+      asc,
+      desc,
+      (ox) => [
         <g
           dragologyKey="q"
+          transform={translate(ox, 0)}
           onClick={
             clickableRoot
               ? (e) => {
@@ -416,10 +434,10 @@ export function layoutMathBox(
             {qGlyph}
           </text>
         </g>,
-        binder.draw(x1, 0),
+        binder.draw(ox + x1, 0),
         <text
           dragologyKey="c"
-          x={x2}
+          x={ox + x2}
           y={0}
           fontSize={fs}
           fontFamily='"STIX Two Text", serif'
@@ -428,8 +446,9 @@ export function layoutMathBox(
         >
           ,
         </text>,
-        body.draw(x3, 0),
-      ]),
+        body.draw(ox + x3, 0),
+      ],
+      needParens,
     );
   }
 
@@ -445,7 +464,7 @@ export function layoutMathBox(
     const totalW = Math.max(0, curX - sep);
     const asc = Math.max(fs * 0.7, ...kids.map((k) => k.asc));
     const desc = Math.max(fs * 0.2, ...kids.map((k) => k.desc));
-    return wrapGroup(totalW, asc, desc, () => kids.map((k, idx) => k.draw(xs[idx], 0)));
+    return wrapGroup(totalW, asc, desc, (ox) => kids.map((k, idx) => k.draw(ox + xs[idx], 0)), needParens);
   }
 
   if (head in INFIX_GLYPH && args.length >= 2) {
@@ -461,20 +480,26 @@ export function layoutMathBox(
       const expY = -Math.max(fs * 0.42, base.asc - supM.desc * 0.6);
       const totalW = base.w + 1.5 + supM.w;
       const asc = Math.max(base.asc, -expY + supM.asc);
-      return wrapGroup(totalW, asc, base.desc, () => [
-        base.draw(0, 0),
-        <text
-          dragologyKey="sq"
-          x={base.w + 1.5}
-          y={expY}
-          fontSize={fs * 0.7}
-          fontFamily='"STIX Two Math", serif'
-          fill={ctx.inkColor}
-          pointerEvents="none"
-        >
-          2
-        </text>,
-      ]);
+      return wrapGroup(
+        totalW,
+        asc,
+        base.desc,
+        (ox) => [
+          base.draw(ox, 0),
+          <text
+            dragologyKey="sq"
+            x={ox + base.w + 1.5}
+            y={expY}
+            fontSize={fs * 0.7}
+            fontFamily='"STIX Two Math", serif'
+            fill={ctx.inkColor}
+            pointerEvents="none"
+          >
+            2
+          </text>,
+        ],
+        needParens,
+      );
     }
 
     const opGlyph = INFIX_GLYPH[head];
@@ -529,53 +554,57 @@ export function layoutMathBox(
     const asc = Math.max(opM.asc, ...kids.map((k) => k.asc));
     const desc = Math.max(opM.desc, ...kids.map((k) => k.desc));
 
-    const core = wrapGroup(curX, asc, desc, () => {
-      const els: Svgx[] = [];
-      kids.forEach((k, idx) => {
-        if (idx > 0 && opXs[idx - 1] >= 0) {
-          const ox = opXs[idx - 1];
-          els.push(
-            <g
-              dragologyKey={`op-${idx}`}
-              transform={translate(ox, 0)}
-              onClick={
-                clickableRoot
-                  ? (e) => {
-                      e.stopPropagation();
-                      ctx.rootConnectiveAction?.();
-                    }
-                  : undefined
-              }
-              style={clickableRoot ? { cursor: "pointer" } : undefined}
-            >
-              <rect
-                dragologyKey="op-bg"
-                x={-3}
-                y={-opM.asc}
-                width={opM.w + 6}
-                height={opM.asc + opM.desc}
-                rx={3}
-                fill={clickableRoot ? ctx.linkWashColor : "transparent"}
-              />
-              <text
-                dragologyKey="op-txt"
-                x={0}
-                y={0}
-                fontSize={fs}
-                fontFamily='"STIX Two Math", serif'
-                fill={clickableRoot ? ctx.linkInkColor : ctx.inkColor}
+    return wrapGroup(
+      curX,
+      asc,
+      desc,
+      (ox) => {
+        const els: Svgx[] = [];
+        kids.forEach((k, idx) => {
+          if (idx > 0 && opXs[idx - 1] >= 0) {
+            const opPos = ox + opXs[idx - 1];
+            els.push(
+              <g
+                dragologyKey={`op-${idx}`}
+                transform={translate(opPos, 0)}
+                onClick={
+                  clickableRoot
+                    ? (e) => {
+                        e.stopPropagation();
+                        ctx.rootConnectiveAction?.();
+                      }
+                    : undefined
+                }
+                style={clickableRoot ? { cursor: "pointer" } : undefined}
               >
-                {opGlyph}
-              </text>
-            </g>,
-          );
-        }
-        els.push(k.draw(childXs[idx], 0));
-      });
-      return els;
-    });
-
-    return withOptionalParens(core);
+                <rect
+                  dragologyKey="op-bg"
+                  x={-3}
+                  y={-opM.asc}
+                  width={opM.w + 6}
+                  height={opM.asc + opM.desc}
+                  rx={3}
+                  fill={clickableRoot ? ctx.linkWashColor : "transparent"}
+                />
+                <text
+                  dragologyKey="op-txt"
+                  x={0}
+                  y={0}
+                  fontSize={fs}
+                  fontFamily='"STIX Two Math", serif'
+                  fill={clickableRoot ? ctx.linkInkColor : ctx.inkColor}
+                >
+                  {opGlyph}
+                </text>
+              </g>,
+            );
+          }
+          els.push(k.draw(ox + childXs[idx], 0));
+        });
+        return els;
+      },
+      needParens,
+    );
   }
 
   const headLabel = CONST_GLYPH[head] ?? head;
@@ -590,18 +619,24 @@ export function layoutMathBox(
   const totalW = Math.max(hm.w, curX - 4);
   const asc = Math.max(hm.asc, ...argBoxes.map((a) => a.asc));
   const desc = Math.max(hm.desc, ...argBoxes.map((a) => a.desc));
-  return wrapGroup(totalW, asc, desc, () => [
-    <text
-      dragologyKey="fn"
-      x={0}
-      y={0}
-      fontSize={fs}
-      fontFamily='"STIX Two Text", serif'
-      fill={ctx.inkColor}
-      pointerEvents="none"
-    >
-      {headLabel}
-    </text>,
-    ...argBoxes.map((ab, idx) => ab.draw(xs[idx], 0)),
-  ]);
+  return wrapGroup(
+    totalW,
+    asc,
+    desc,
+    (ox) => [
+      <text
+        dragologyKey="fn"
+        x={ox}
+        y={0}
+        fontSize={fs}
+        fontFamily='"STIX Two Text", serif'
+        fill={ctx.inkColor}
+        pointerEvents="none"
+      >
+        {headLabel}
+      </text>,
+      ...argBoxes.map((ab, idx) => ab.draw(ox + xs[idx], 0)),
+    ],
+    needParens,
+  );
 }

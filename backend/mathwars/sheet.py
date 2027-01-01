@@ -579,6 +579,20 @@ def lean_to_sheet(
     )
 
 
+def _lean_formula_for_cell(c: Cell) -> str:
+    """Project a cell's formula into valid Lean 4 syntax through `MathJSON` when parseable."""
+    raw = (c.formula or "").strip()
+    if not raw or c.role == "calc" or raw.startswith("_ "):
+        return raw
+    # Preserve raw Lean expressions that already use Lean-only syntax (`∣`, `∃`, binder `(x : T)`, `MathWars.`)
+    if any(tok in raw for tok in ("∣", "⟨", "⟩", " : ")):
+        return raw
+    c.refresh_projections()
+    if c.math_json != "Nothing":
+        return mathjson_to_lean(c.math_json)
+    return raw
+
+
 def sheet_to_fitch_scope(sheet: Sheet) -> FitchScope:
     """Project a flat `Sheet` back into a nested `FitchScope` tree for Lean 4 compilation."""
     premises: list[FitchLine] = []
@@ -625,7 +639,7 @@ def sheet_to_fitch_scope(sheet: Sheet) -> FitchScope:
                 FitchLine(
                     id=c.id,
                     label=c.label,
-                    formula=c.formula,
+                    formula=_lean_formula_for_cell(c),
                     rule="Hypothesis",
                     kind="assumption",
                     tactic=c.tactic,
@@ -637,11 +651,12 @@ def sheet_to_fitch_scope(sheet: Sheet) -> FitchScope:
 
         if c.role == "let":
             lhs_lbl = c.label or f"let_{c.id}"
+            lean_rhs = _lean_formula_for_cell(c)
             cur.items.append(
                 FitchLine(
                     id=c.id,
                     label=lhs_lbl,
-                    formula=f"{lhs_lbl} = {c.formula}" if "=" not in c.formula else c.formula,
+                    formula=f"{lhs_lbl} = {lean_rhs}" if "=" not in lean_rhs else lean_rhs,
                     rule="Have",
                     tactic=c.tactic or "rfl",
                     kind="step",
@@ -654,7 +669,7 @@ def sheet_to_fitch_scope(sheet: Sheet) -> FitchScope:
             FitchLine(
                 id=c.id,
                 label=c.label,
-                formula=c.formula,
+                formula=_lean_formula_for_cell(c),
                 rule=c.rule,
                 refs=list(c.refs),
                 tactic=c.tactic,

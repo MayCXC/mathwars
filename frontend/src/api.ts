@@ -52,6 +52,10 @@ export function subscribeSequentDag(
   }
   const url = `/api/sequents/${encodeURIComponent(sequentId)}/dag/stream`;
   const es = new EventSource(url, { withCredentials: true });
+  const closeOnUnload = () => es.close();
+  if (typeof window !== "undefined") {
+    window.addEventListener("beforeunload", closeOnUnload);
+  }
   const handler = (ev: MessageEvent) => {
     try {
       const parsed = JSON.parse(String(ev.data)) as {
@@ -68,6 +72,9 @@ export function subscribeSequentDag(
   };
   es.addEventListener("dag", handler);
   return () => {
+    if (typeof window !== "undefined") {
+      window.removeEventListener("beforeunload", closeOnUnload);
+    }
     es.removeEventListener("dag", handler);
     es.close();
   };

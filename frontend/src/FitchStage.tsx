@@ -46,6 +46,8 @@ export interface InlineRowEditTarget {
   mode: "edit" | "append";
   depth: number;
   initialText: string;
+  placeholder?: string;
+  promptLabel?: string;
 }
 
 interface FitchPalette {
@@ -158,6 +160,8 @@ function computeFitchBarSpans(visCells: SheetCell[]): BarSpan[] {
 function HostedRowEditor({
   initialText,
   depth,
+  placeholder,
+  promptLabel,
   onProbe,
   onSubmit,
   onIndentDelta,
@@ -165,6 +169,8 @@ function HostedRowEditor({
 }: {
   initialText: string;
   depth: number;
+  placeholder?: string;
+  promptLabel?: string;
   onProbe?: (
     text: string,
     curDepth: number,
@@ -237,11 +243,27 @@ function HostedRowEditor({
       onClick={(e) => e.stopPropagation()}
     >
       <div className="hosted-fitch-editor">
+        {promptLabel && (
+          <span
+            style={{
+              fontFamily: "var(--font-math)",
+              fontSize: "0.92rem",
+              color: "var(--ink-muted)",
+              whiteSpace: "nowrap",
+              marginRight: "0.35rem",
+            }}
+          >
+            {promptLabel}
+          </span>
+        )}
         <input
           className="hosted-fitch-input"
           value={text}
           autoFocus
-          placeholder="h1 : 0 <= (a - b)*(a - b) [Have: exact MathWars.int_sq_nonneg (a - b)]  (Tab indents bar)"
+          placeholder={
+            placeholder ||
+            "h1 : 0 <= (a - b)^2  or  0 <= (a - b)^2 [exact MathWars.int_sq_nonneg (a - b)]"
+          }
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Tab") {
@@ -589,10 +611,53 @@ export function FitchStage({
           const rowHeight = isEditingThis ? 64 : baselineOffset + desc + 10;
           const rowBottom = rowTop + rowHeight;
 
+          const openEdit = () => {
+            if (isLockedHeader) return;
+            if (isOpen && cell.role === "goal") {
+              onStartEditRow({
+                cellId: cell.id,
+                mode: "edit",
+                depth: cell.depth,
+                initialText: "",
+                promptLabel: `⊢ ${cell.formula}`,
+                placeholder:
+                  "justify goal (e.g. omega, decide, exact MathWars.int_am_gm a b, →E hqr, hq, exact?)",
+              });
+              return;
+            }
+            if (isOpen) {
+              const prefix = cell.label ? `${cell.label} : ` : "";
+              onStartEditRow({
+                cellId: cell.id,
+                mode: "edit",
+                depth: cell.depth,
+                initialText: "",
+                promptLabel: `${prefix}${cell.formula}`,
+                placeholder:
+                  "justify step (e.g. omega, →E hpq, hp, exact ...) or type label : new_formula",
+              });
+              return;
+            }
+            const tacSuffix = cell.tactic
+              ? ` [${cell.tactic}]`
+              : cell.rule
+                ? ` [${cell.rule}${cell.refs.length ? " " + cell.refs.join(", ") : ""}]`
+                : "";
+            const sep = cell.role === "let" ? ":=" : ":";
+            const prefix = cell.label && cell.role !== "goal" ? `${cell.label} ${sep} ` : "";
+            onStartEditRow({
+              cellId: cell.id,
+              mode: "edit",
+              depth: cell.depth,
+              initialText: `${prefix}${cell.formula}${tacSuffix}`,
+              placeholder: "edit formula or [justification]",
+            });
+          };
+
           let curX = formulaX;
           const prefixEls: Svgx[] = [];
           if (!isEditingThis) {
-            if (isOpen) {
+            if (cell.role === "goal") {
               prefixEls.push(
                 <text
                   dragologyKey="turnstile"
@@ -600,14 +665,16 @@ export function FitchStage({
                   y={baselineOffset}
                   fontSize={17}
                   fontFamily='"STIX Two Math", serif'
-                  fill={pal.hole}
-                  pointerEvents="none"
+                  fill={isOpen ? pal.hole : pal.verified}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={openEdit}
+                  style={{ cursor: "pointer" }}
                 >
                   ⊢
                 </text>,
               );
               curX += 18;
-            } else if (cell.label && cell.role !== "goal") {
+            } else if (cell.label) {
               const sep = cell.role === "let" ? ":=" : ":";
               const lblStr = `${cell.label} ${sep}`;
               prefixEls.push(
@@ -619,7 +686,9 @@ export function FitchStage({
                   fontStyle="italic"
                   fontFamily='"STIX Two Text", serif'
                   fill={pal.faint}
-                  pointerEvents="none"
+                  onPointerDown={isLockedHeader ? undefined : (e) => e.stopPropagation()}
+                  onClick={isLockedHeader ? undefined : openEdit}
+                  style={isLockedHeader ? undefined : { cursor: "pointer" }}
                 >
                   {lblStr}
                 </text>,
@@ -631,27 +700,12 @@ export function FitchStage({
           let justText = cell.rule === "Hypothesis" ? "Hyp" : cell.rule;
           if (cell.refs.length > 0 && !isOpen) {
             justText = `${justText} ${cell.refs.join(", ")}`;
+          } else if (!isOpen && cell.tactic && (!justText || justText === "Have")) {
+            justText = cell.tactic.length > 20 ? `${cell.tactic.slice(0, 19)}…` : cell.tactic;
           }
           if (isOpen) {
-            justText = searchingHole ? "…" : "◯";
+            justText = "◯ justify";
           }
-
-          const rowColor = cell.plot_color || pal.muted;
-          const openEdit = () => {
-            if (isLockedHeader) return;
-            const cite =
-              cell.rule && !isOpen
-                ? ` [${cell.rule}${cell.refs.length ? " " + cell.refs.join(", ") : ""}]`
-                : "";
-            const sep = cell.role === "let" ? ":=" : ":";
-            const prefix = cell.label && cell.role !== "goal" ? `${cell.label} ${sep} ` : "";
-            onStartEditRow({
-              cellId: cell.id,
-              mode: "edit",
-              depth: cell.depth,
-              initialText: `${prefix}${cell.formula}${cite}`,
-            });
-          };
 
           const handleCircleToggle = (e: React.MouseEvent) => {
             e.stopPropagation();
@@ -670,7 +724,8 @@ export function FitchStage({
             }
           };
 
-          const rowOutlineDrag = buildRowOutlineDragSpec(fullIdx);
+            const rowColor = cell.plot_color || pal.muted;
+            const rowOutlineDrag = buildRowOutlineDragSpec(fullIdx);
 
           rowElements.push(
             <g
@@ -736,6 +791,8 @@ export function FitchStage({
                   <HostedRowEditor
                     initialText={editingTarget.initialText}
                     depth={editingTarget.depth}
+                    placeholder={editingTarget.placeholder}
+                    promptLabel={editingTarget.promptLabel}
                     onProbe={
                       onProbeEditRow
                         ? (txt, dCur, sig) => onProbeEditRow(editingTarget, txt, dCur, sig)
@@ -759,20 +816,13 @@ export function FitchStage({
                     dragologyKey="just-col"
                     transform={translate(justColX, baselineOffset)}
                     onPointerDown={(e) => e.stopPropagation()}
-                    onClick={
-                      isOpen
-                        ? (e) => {
-                            e.stopPropagation();
-                            onSearchHole(cell);
-                          }
-                        : openEdit
-                    }
+                    onClick={isLockedHeader ? undefined : openEdit}
                     style={{ cursor: isLockedHeader ? "default" : "pointer" }}
                   >
                     <text
                       x={0}
                       y={0}
-                      fontSize={isOpen ? 16 : 14.5}
+                      fontSize={isOpen ? 14.5 : 14.5}
                       fontFamily='"STIX Two Text", serif'
                       fill={
                         isErrorHole || isRefuted
@@ -815,6 +865,8 @@ export function FitchStage({
                 <HostedRowEditor
                   initialText={editingTarget.initialText}
                   depth={editingTarget.depth}
+                  placeholder={editingTarget.placeholder}
+                  promptLabel={editingTarget.promptLabel}
                   onProbe={
                     onProbeEditRow
                       ? (txt, dCur, sig) => onProbeEditRow(editingTarget, txt, dCur, sig)

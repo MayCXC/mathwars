@@ -161,13 +161,29 @@ def _rule_to_lean_tactic(line: FitchLine) -> str:
     if line.tactic.strip():
         return line.tactic.strip()
 
-    rule = (line.rule or "").strip().lower()
+    raw_rule = (line.rule or "").strip()
+    rule = raw_rule.lower()
     refs = [r.strip() for r in line.refs if r.strip()]
 
-    if rule in ("?", "hole", "open", "sorry"):
+    if rule in ("", "?", "hole", "open", "sorry"):
         return "sorry"
-    if rule in ("omega", "grind", "linarith", "ring", "simp", "decide", "rfl", "trivial", "assumption"):
+    if rule in (
+        "omega",
+        "grind",
+        "linarith",
+        "ring",
+        "simp",
+        "decide",
+        "rfl",
+        "trivial",
+        "assumption",
+        "exact?",
+        "apply?",
+        "simp?",
+    ):
         return rule
+    if raw_rule.startswith(("exact ", "apply ", "rw ", "simp ", "refine ", "intro ", "rcases ", "cases ")):
+        return raw_rule
     if rule in ("reit", "reiterate", "exact"):
         return f"exact {refs[0]}" if refs else "assumption"
     if rule in ("→e", "->e", "mp", "modus ponens"):
@@ -206,6 +222,8 @@ def _rule_to_lean_tactic(line: FitchLine) -> str:
         return "assumption"
     if refs:
         return f"exact {' '.join(refs)}"
+    if rule == "have":
+        return "sorry"
     return "omega"
 
 

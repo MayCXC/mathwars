@@ -334,3 +334,52 @@ def test_pydantic_settings_and_native_genai_env_precedence(monkeypatch) -> None:
     monkeypatch.setenv("GOOGLE_API_KEY", "test-google-key")
     svc_both = GeminiService(cfg)
     assert svc_both._get_client()._api_client.api_key == "test-google-key"
+
+
+def test_curated_catalog_vs_runtime_persistence_and_ascii_mathjson_compilation(tmp_path: Path) -> None:
+    from mathwars.mathjson import expr_to_mathjson, mathjson_to_lean
+    from mathwars.sheet import Sheet, sheet_to_lean
+
+    # 1. Curated Sequents are served directly from code without writing dual copies into the `sequents` table
+    store = MathWarsStore(backend="sqlite", sqlite_path=tmp_path / "split.db", embedding_dim=64)
+    assert len(store.list_sequents()) == 12
+    assert store._conn is not None
+    db_count = store._conn.execute("SELECT COUNT(*) FROM sequents").fetchone()[0]
+    assert db_count == 0
+
+    # Runtime custom Sequents DO persist in the `sequents` store
+    store.save_sequent(
+        {
+            "id": "custom_test_1",
+            "theory": "Number Theory",
+            "tier": 1,
+            "title": "Custom Reflexivity",
+            "polarity": "prove",
+            "prompt": "Prove n = n.",
+            "theorem_name": "custom_refl",
+            "theorem_signature": "(n : Nat) : n = n",
+            "starter_lean": "",
+        }
+    )
+    assert store._conn.execute("SELECT COUNT(*) FROM sequents").fetchone()[0] == 1
+    assert len(store.list_sequents()) == 13
+
+    # 2. Normative MathJSON -> Lean 4 projection handles squares `(a - b)^2` and right-associative `Implies`
+    assert mathjson_to_lean(expr_to_mathjson("0 <= (a - b)^2")) == "0 ≤ (a - b) * (a - b)"
+    assert mathjson_to_lean(expr_to_mathjson("(P -> Q) -> R")) == "(P → Q) → R"
+    assert mathjson_to_lean(expr_to_mathjson("a - (b - c)")) == "a - (b - c)"
+
+    # 3. Unjustified intermediate claims compile to `sorry` open holes (never bogus `omega` errors)
+    s = Sheet.from_dict(
+        {
+            "theorem_name": "sequent_am_gm",
+            "theorem_signature": "(a b : Int) : 2 * a * b ≤ a * a + b * b",
+            "goal_formula": "2 * a * b ≤ a * a + b * b",
+            "cells": [
+                {"id": "c1", "depth": 0, "role": "claim", "label": "h1", "formula": "0 <= (a - b)^2", "rule": "?"},
+                {"id": "g1", "depth": 0, "role": "goal", "formula": "2 * a * b <= a^2 + b^2", "rule": "?"},
+            ],
+        }
+    )
+    compiled = sheet_to_lean(s)
+    assert "have h1 : 0 ≤ (a - b) * (a - b) := by sorry" in compiled.tactic_body

@@ -147,7 +147,7 @@ class GeminiService:
         if self._client is None:
             from google import genai
 
-            self._client = genai.Client(http_options={"timeout": 20_000})
+            self._client = genai.Client()
         return self._client
 
     def _get_v1beta_client(self) -> Any:
@@ -155,7 +155,7 @@ class GeminiService:
             from google import genai
 
             self._v1beta_client = genai.Client(
-                http_options={"api_version": "v1beta", "timeout": 15_000},
+                http_options={"api_version": "v1beta"},
             )
         return self._v1beta_client
 
@@ -402,21 +402,36 @@ class GeminiService:
             "NO Mathlib imports, NO sorry, NO native_decide.\n"
             f"Topic request:\n{topic_prompt}\n"
         )
-        interaction = _with_backoff(
-            lambda: client.interactions.create(
-                model=self.settings.model_deep,
-                input=prompt,
-                response_format={
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": GeneratedSequentResponse.model_json_schema(),
-                },
+        used_model = self.settings.model_deep
+        try:
+            interaction = _with_backoff(
+                lambda: client.interactions.create(
+                    model=used_model,
+                    input=prompt,
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": GeneratedSequentResponse.model_json_schema(),
+                    },
+                )
             )
-        )
+        except Exception:
+            used_model = self.settings.model_interactive
+            interaction = _with_backoff(
+                lambda: client.interactions.create(
+                    model=used_model,
+                    input=prompt,
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": GeneratedSequentResponse.model_json_schema(),
+                    },
+                )
+            )
         parsed = GeneratedSequentResponse.model_validate_json(interaction.output_text)
         return {
             "interaction_id": getattr(interaction, "id", None),
-            "model": self.settings.model_deep,
+            "model": used_model,
             **parsed.model_dump(),
         }
 
