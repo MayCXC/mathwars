@@ -333,6 +333,7 @@ def fitch_to_lean(root: FitchScope) -> CompiledFitch:
 # --- Reverse parser: Lean 4 tactic script -> structured FitchScope tree ---
 
 _HAVE_RE = re.compile(r"^have\s+([A-Za-z0-9_']*)\s*:\s*(.+?)\s*:=\s*(?:by\s+)?(.+)$")
+_HAVE_HEAD_BY_RE = re.compile(r"^have\s+([A-Za-z0-9_']*)\s*:\s*(.+?)\s*:=\s*by$")
 _INTRO_RE = re.compile(r"^intro\s+(.+)$")
 _BY_CASES_RE = re.compile(r"^by_cases\s+([A-Za-z0-9_']+)\s*:\s*(.+)$")
 _BY_CONTRA_RE = re.compile(r"^by_contra(?:\s+([A-Za-z0-9_']+))?$")
@@ -441,7 +442,29 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
         items=[],
     )
 
-    raw_lines = [ln for ln in (tactic_body or "").splitlines() if ln.strip() and not ln.strip().startswith("--")]
+    raw_lines_unfolded = [
+        ln for ln in (tactic_body or "").splitlines() if ln.strip() and not ln.strip().startswith("--")
+    ]
+    raw_lines: list[str] = []
+    idx_ln = 0
+    while idx_ln < len(raw_lines_unfolded):
+        cur = raw_lines_unfolded[idx_ln]
+        cur_indent = len(cur) - len(cur.lstrip(" "))
+        if _HAVE_HEAD_BY_RE.match(cur.strip()):
+            sub_tacs: list[str] = []
+            idx_ln += 1
+            while idx_ln < len(raw_lines_unfolded):
+                nxt = raw_lines_unfolded[idx_ln]
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                if nxt_indent <= cur_indent:
+                    break
+                sub_tacs.append(nxt.strip())
+                idx_ln += 1
+            joined_tac = "; ".join(sub_tacs) if sub_tacs else "sorry"
+            raw_lines.append(f"{cur.rstrip()} {joined_tac}")
+            continue
+        raw_lines.append(cur)
+        idx_ln += 1
     counter = 0
 
     def next_id(prefix: str) -> str:

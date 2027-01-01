@@ -32,7 +32,7 @@ from .ranking import (
     rm3_viewer_profile,
 )
 from .sequents import CURATED_SEQUENTS
-from .sheet import lean_to_sheet, sheet_to_lean
+from .sheet import lean_to_sheet, merge_sheet_lattice, sheet_to_lean
 
 
 class MathWarsStore:
@@ -308,13 +308,17 @@ class MathWarsStore:
                         "created_at": now,
                     }
                     doc_ref.set(full)
-                elif node.get("verification") is not None:
-                    doc_ref.update(
-                        {
-                            "verification": node["verification"],
-                            "sheet": node["sheet"],
-                        }
+                elif node.get("verification") is not None or node.get("sheet") is not None:
+                    prev_doc = snap.to_dict() or {}
+                    merged_sheet = (
+                        merge_sheet_lattice(prev_doc.get("sheet"), node["sheet"])
+                        if isinstance(node.get("sheet"), dict)
+                        else prev_doc.get("sheet")
                     )
+                    upd: dict[str, Any] = {"sheet": merged_sheet}
+                    if node.get("verification") is not None:
+                        upd["verification"] = node["verification"]
+                    doc_ref.update(upd)
                 if parent_id:
                     self._fs_col("proof_nodes").document(str(parent_id)).update(
                         {"children_ids": fs.ArrayUnion([state_id])}
@@ -343,12 +347,14 @@ class MathWarsStore:
                         now,
                     ),
                 )
-            elif node.get("verification") is not None:
+            elif node.get("verification") is not None or node.get("sheet") is not None:
                 base_payload = {
                     k: v for k, v in existing.items() if k not in ("visits", "value_sum", "children_ids", "created_at")
                 }
-                base_payload["verification"] = node["verification"]
-                base_payload["sheet"] = node["sheet"]
+                if node.get("verification") is not None:
+                    base_payload["verification"] = node["verification"]
+                if isinstance(node.get("sheet"), dict):
+                    base_payload["sheet"] = merge_sheet_lattice(existing.get("sheet"), node["sheet"])
                 self._conn.execute(
                     "UPDATE proof_nodes SET payload_json = ? WHERE state_id = ?",
                     (json.dumps(base_payload), state_id),

@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -203,6 +204,7 @@ class LeanKernelVerifier:
         self.lean_env_dir = Path(lean_env_dir).resolve()
         self.timeout_s = float(timeout_s)
         self._beam_daemon_proc: subprocess.Popen[str] | None = None
+        self._beam_lock = threading.Lock()
         self._cached_symbols: list[dict[str, str]] | None = None
 
     def _clean_lean_env(self, home_dir: Path | None = None) -> dict[str, str]:
@@ -444,6 +446,184 @@ class LeanKernelVerifier:
             allow_sorry=True,
         )
 
+    def _verify_via_warm_beam(
+        self,
+        *,
+        beam_bin: str,
+        theorem_name: str,
+        theorem_signature: str,
+        tactic_body: str,
+        line_to_fitch_id: dict[int, str],
+        allow_sorry: bool,
+        imports: tuple[str, ...] = ("MathWarsLib",),
+        focus_body_line: int | None = None,
+    ) -> VerificationResult | None:
+        """Stateless warm `lean-beam sync BeamScratch.lean --diagnostics all` check.
+
+        Keeping a single persistent `BeamScratch.lean` inside `lean_env_dir` preserves Lean LSP's
+        elaborated `import MathWarsLib` header snapshot across calls without retaining cross-request
+        proof session state.
+        """
+        if not self.lean_env_dir.is_dir():
+            return None
+        t0 = time.monotonic()
+        env = self._clean_lean_env()
+        scratch_rel = "BeamScratch.lean"
+        scratch_file = self.lean_env_dir / scratch_rel
+        root_arg = str(self.lean_env_dir)
+
+        with self._beam_lock:
+            if not self._ensure_beam_daemon(beam_bin, env):
+                return None
+            source, body_start_line = assemble_verification_file(
+                theorem_name=theorem_name,
+                theorem_signature=theorem_signature,
+                tactic_body=tactic_body,
+                imports=imports,
+            )
+            try:
+                scratch_file.write_text(source, encoding="utf-8")
+                sync_p = subprocess.run(
+                    [beam_bin, "--root", root_arg, "sync", scratch_rel, "--diagnostics", "all"],
+                    cwd=root_arg,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=min(12.0, self.timeout_s),
+                    check=False,
+                )
+                if sync_p.returncode != 0 or not sync_p.stdout.strip():
+                    return None
+                sync_outer = json.loads(sync_p.stdout)
+                if not sync_outer.get("ok", True):
+                    return None
+                res = sync_outer.get("result") if isinstance(sync_outer.get("result"), dict) else sync_outer
+                doc_ver = str(res.get("version", 1))
+                diag_block = res.get("diagnostics") or {}
+                items = diag_block.get("items") or []
+                readiness = res.get("readiness") or {}
+
+                diags: list[KernelDiagnostic] = []
+                axioms: list[str] = []
+                goal_chunks: list[str] = []
+                try_this: list[str] = []
+                sev_map = {1: "error", 2: "warning", 3: "information", 4: "hint"}
+
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    raw_sev = it.get("severity", "information")
+                    sev = sev_map.get(raw_sev, str(raw_sev).lower())
+                    if sev == "information":
+                        sev = "info"
+                    msg = str(it.get("message") or "").strip()
+                    rng = (it.get("range") or {}).get("start") or {}
+                    ln_num = int(rng.get("line", 0)) + 1
+                    col_num = int(rng.get("character", 0)) + 1
+                    body_line = max(0, ln_num - body_start_line + 1) if ln_num > 0 else 0
+
+                    for tt in _extract_try_this(msg):
+                        if tt not in try_this:
+                            try_this.append(tt)
+
+                    if f"'{theorem_name}' does not depend on any axioms" in msg:
+                        continue
+                    m_ax = _AXIOMS_RE.search(msg)
+                    if m_ax:
+                        axioms.extend([tok.strip() for tok in m_ax.group(1).split(",") if tok.strip()])
+                        continue
+
+                    if "unsolved goals" in msg:
+                        goal_chunks.append(msg)
+
+                    diags.append(
+                        KernelDiagnostic(
+                            line=body_line,
+                            col=col_num,
+                            severity=sev,
+                            message=msg,
+                            fitch_line_id=line_to_fitch_id.get(body_line),
+                        )
+                    )
+
+                for bmsg in readiness.get("blockingMessages") or readiness.get("blocking_messages") or []:
+                    if isinstance(bmsg, dict) and bmsg.get("message"):
+                        diags.append(
+                            KernelDiagnostic(
+                                line=0,
+                                col=0,
+                                severity="error",
+                                message=str(bmsg["message"]).strip(),
+                            )
+                        )
+
+                goal_summary = "\n\n".join(goal_chunks)[:1600]
+                proof_state = parse_lean_unsolved_goals_to_beam(goal_summary)
+
+                if focus_body_line is not None and not proof_state.get("goals"):
+                    lsp_line_0 = max(0, body_start_line + focus_body_line - 2)
+                    goals_p = subprocess.run(
+                        [beam_bin, "--root", root_arg, "goals", "before", scratch_rel, doc_ver, str(lsp_line_0), "2"],
+                        cwd=root_arg,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    if goals_p.returncode == 0 and goals_p.stdout.strip():
+                        g_outer = json.loads(goals_p.stdout)
+                        g_res = g_outer.get("result") if isinstance(g_outer.get("result"), dict) else g_outer
+                        ps_focus = enrich_beam_proof_state(g_res.get("proof_state") or g_res)
+                        if ps_focus.get("goals"):
+                            proof_state = ps_focus
+
+                cleaned_body = re.sub(r"/-.*?-/", "", tactic_body or "", flags=re.DOTALL)
+                cleaned_body = re.sub(r"--[^\n]*", "", cleaned_body)
+                uses_sorry = any("sorry" in ax.lower() for ax in axioms) or bool(re.search(r"\bsorry\b", cleaned_body))
+                bad_axioms = [ax for ax in axioms if ax not in ALLOWED_AXIOMS]
+                if allow_sorry:
+                    bad_axioms = [ax for ax in bad_axioms if "sorry" not in ax.lower()]
+
+                save_ready = bool(readiness.get("save_ready", readiness.get("saveReady", True)))
+                err_count = int((diag_block.get("counts") or {}).get("error", 0))
+                has_error = (not save_ready) or err_count > 0 or any(d.severity == "error" for d in diags)
+                if not allow_sorry and uses_sorry:
+                    has_error = True
+                if bad_axioms:
+                    has_error = True
+                    diags.append(
+                        KernelDiagnostic(
+                            line=0,
+                            col=0,
+                            severity="error",
+                            message=f"Non-standard axioms used: {', '.join(bad_axioms)}",
+                        )
+                    )
+
+                verified = (not has_error) and (not uses_sorry)
+                err_reason = ""
+                if not verified:
+                    first_err = next((d.message for d in diags if d.severity == "error"), "")
+                    err_reason = first_err or (
+                        "proof incomplete (contains sorry)" if uses_sorry else "verification failed"
+                    )
+
+                return VerificationResult(
+                    verified=verified,
+                    kernel_available=True,
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    axioms=tuple(axioms),
+                    constructive=verified and ("Classical.choice" not in axioms),
+                    diagnostics=tuple(diags),
+                    goal_summary=goal_summary,
+                    proof_state=proof_state,
+                    try_this=tuple(try_this),
+                    error_reason=err_reason,
+                )
+            except Exception:
+                return None
+
     def probe_draft_sheet(
         self,
         *,
@@ -453,8 +633,8 @@ class LeanKernelVerifier:
         line_to_fitch_id: dict[int, str],
         focus_body_line: int | None = None,
     ) -> VerificationResult:
-        """Stateless live row-edit probe: runs warm `lean-beam` (`sync` + `goals` / `todo`) when active,
-        falling back seamlessly to fast direct `LEAN_PATH` `lean --json`.
+        """Stateless live row-edit probe: runs warm `lean-beam sync` + `goals before` when active,
+        falling back seamlessly to direct `LEAN_PATH` `lean --json`.
         """
         _, _, beam_bin = find_lean_binaries()
         static_errs = static_check_proof_body(tactic_body, allow_sorry=True)
@@ -468,87 +648,26 @@ class LeanKernelVerifier:
                 error_reason=static_errs[0],
             )
 
-        base_res = self.verify(
+        if beam_bin:
+            warm = self._verify_via_warm_beam(
+                beam_bin=beam_bin,
+                theorem_name=theorem_name,
+                theorem_signature=theorem_signature,
+                tactic_body=tactic_body,
+                line_to_fitch_id=line_to_fitch_id,
+                allow_sorry=True,
+                focus_body_line=focus_body_line,
+            )
+            if warm is not None:
+                return warm
+
+        return self.verify(
             theorem_name=theorem_name,
             theorem_signature=theorem_signature,
             tactic_body=tactic_body,
             line_to_fitch_id=line_to_fitch_id,
             allow_sorry=True,
         )
-        if not base_res.kernel_available or not beam_bin or not self.lean_env_dir.is_dir():
-            return base_res
-        if focus_body_line is None or (base_res.proof_state and base_res.proof_state.get("goals")):
-            return base_res
-
-        # Query warm `lean-beam goals` at the focused row's 0-based line to surface intermediate scope hyps/target
-        env = self._clean_lean_env()
-        probe_rel = f"BeamEdit_{uuid.uuid4().hex[:10]}.lean"
-        probe_file = self.lean_env_dir / probe_rel
-        try:
-            if self._ensure_beam_daemon(beam_bin, env):
-                source, body_start = assemble_verification_file(
-                    theorem_name=theorem_name,
-                    theorem_signature=theorem_signature,
-                    tactic_body=tactic_body,
-                )
-                probe_file.write_text(source, encoding="utf-8")
-                root_arg = str(self.lean_env_dir)
-                sync_p = subprocess.run(
-                    [beam_bin, "--root", root_arg, "sync", probe_rel],
-                    cwd=root_arg,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=4.0,
-                    check=False,
-                )
-                if sync_p.returncode == 0 and sync_p.stdout.strip():
-                    sync_outer = json.loads(sync_p.stdout)
-                    doc_ver = str((sync_outer.get("result") or {}).get("version", 1))
-                    lsp_line_0 = max(0, body_start + focus_body_line - 2)
-                    goals_p = subprocess.run(
-                        [beam_bin, "--root", root_arg, "goals", probe_rel, doc_ver, str(lsp_line_0), "2", "before"],
-                        cwd=root_arg,
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=3.0,
-                        check=False,
-                    )
-                    if goals_p.returncode == 0 and goals_p.stdout.strip():
-                        g_outer = json.loads(goals_p.stdout)
-                        g_res = g_outer.get("result") if isinstance(g_outer.get("result"), dict) else g_outer
-                        ps = enrich_beam_proof_state(g_res.get("proof_state") or g_res)
-                        if ps.get("goals"):
-                            return VerificationResult(
-                                verified=base_res.verified,
-                                kernel_available=True,
-                                elapsed_ms=base_res.elapsed_ms,
-                                axioms=base_res.axioms,
-                                constructive=base_res.constructive,
-                                diagnostics=base_res.diagnostics,
-                                goal_summary=base_res.goal_summary,
-                                proof_state=ps,
-                                try_this=base_res.try_this,
-                                error_reason=base_res.error_reason,
-                            )
-        except Exception:
-            pass
-        finally:
-            try:
-                if probe_file.exists():
-                    subprocess.run(
-                        [beam_bin, "--root", str(self.lean_env_dir), "close", probe_rel],
-                        cwd=str(self.lean_env_dir),
-                        env=env,
-                        capture_output=True,
-                        timeout=1.5,
-                        check=False,
-                    )
-                    probe_file.unlink(missing_ok=True)
-            except Exception:
-                probe_file.unlink(missing_ok=True)
-        return base_res
 
     def verify(
         self,
@@ -574,7 +693,7 @@ class LeanKernelVerifier:
                 error_reason=static_errs[0],
             )
 
-        lake_bin, lean_bin, _ = find_lean_binaries()
+        lake_bin, lean_bin, beam_bin = find_lean_binaries()
         if not lean_bin and not lake_bin:
             return VerificationResult(
                 verified=False,
@@ -591,6 +710,19 @@ class LeanKernelVerifier:
                 proof_state={"goals": []},
                 error_reason="lean_not_installed",
             )
+
+        if beam_bin:
+            warm = self._verify_via_warm_beam(
+                beam_bin=beam_bin,
+                theorem_name=theorem_name,
+                theorem_signature=theorem_signature,
+                tactic_body=tactic_body,
+                line_to_fitch_id=line_to_fitch_id or {},
+                allow_sorry=allow_sorry,
+                imports=imports,
+            )
+            if warm is not None:
+                return warm
 
         source, body_start_line = assemble_verification_file(
             theorem_name=theorem_name,
@@ -647,9 +779,14 @@ class LeanKernelVerifier:
             line_to_fitch_id=line_to_fitch_id or {},
         )
 
+        cleaned_body = re.sub(r"/-.*?-/", "", tactic_body or "", flags=re.DOTALL)
+        cleaned_body = re.sub(r"--[^\n]*", "", cleaned_body)
+        uses_sorry = any("sorry" in ax.lower() for ax in axioms) or bool(re.search(r"\bsorry\b", cleaned_body))
         bad_axioms = [ax for ax in axioms if ax not in ALLOWED_AXIOMS]
+        if allow_sorry:
+            bad_axioms = [ax for ax in bad_axioms if "sorry" not in ax.lower()]
         has_error = proc.returncode != 0 or any(d.severity == "error" for d in diags)
-        if not allow_sorry and any("sorry" in ax.lower() for ax in axioms):
+        if not allow_sorry and uses_sorry:
             has_error = True
         if bad_axioms:
             has_error = True
@@ -664,11 +801,11 @@ class LeanKernelVerifier:
             )
 
         proof_state = parse_lean_unsolved_goals_to_beam(goal_summary)
-        verified = (not has_error) and (not allow_sorry)
+        verified = (not has_error) and (not uses_sorry)
         err_reason = ""
         if not verified:
             first_err = next((d.message for d in diags if d.severity == "error"), "")
-            err_reason = first_err or ("proof incomplete (contains sorry)" if allow_sorry else "verification failed")
+            err_reason = first_err or ("proof incomplete (contains sorry)" if uses_sorry else "verification failed")
 
         return VerificationResult(
             verified=verified,

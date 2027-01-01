@@ -572,18 +572,6 @@ def create_app(
         )
         err_msgs = {d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
         full_ver = ver.verified
-        if not full_ver and ver.kernel_available and req.allow_sorry:
-            strict = mw_verifier.verify(
-                theorem_name=seq["theorem_name"],
-                theorem_signature=seq["theorem_signature"],
-                tactic_body=body,
-                line_to_fitch_id=line_map,
-                allow_sorry=False,
-            )
-            if strict.verified:
-                ver = strict
-                full_ver = True
-                err_msgs = {}
         mark_sheet_kernel_verified(
             sheet,
             error_fitch_ids=set(err_msgs.keys()),

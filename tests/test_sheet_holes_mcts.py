@@ -181,3 +181,38 @@ def test_proof_dag_crdt_and_puct_mcts(tmp_path: Path) -> None:
     assert res["winning_state_id"] is not None
     root_after = store.get_proof_node(seq["root_state_id"])
     assert root_after is not None and root_after["visits"] >= 1
+
+
+def test_multiline_have_folding_and_cvrdt_sheet_lattice_join(tmp_path: Path) -> None:
+    from mathwars.sheet import merge_sheet_lattice
+
+    sheet = lean_to_sheet(
+        "have h_sq : 0 ≤ (a - b) * (a - b) := by\n  exact MathWars.int_sq_nonneg (a - b)\nexact MathWars.int_am_gm a b",
+        theorem_name="sequent_am_gm",
+        theorem_signature="(a b : Int) : 2 * a * b ≤ a * a + b * b",
+    )
+    claims = [c for c in sheet.cells if c.role == "claim"]
+    assert len(claims) == 1
+    assert claims[0].label == "h_sq"
+    assert claims[0].tactic == "exact MathWars.int_sq_nonneg (a - b)"
+
+    # Componentwise `(p1 | p2, r1 | r2)` join across two Proof-DAG upserts at the same `state_id`
+    s_proved = sheet.to_dict()
+    for c in s_proved["cells"]:
+        if c["label"] == "h_sq":
+            c["hole_kind"] = "filled"
+            c["proved_bit"] = True
+            c["refuted_bit"] = False
+    s_refuted = sheet.to_dict()
+    for c in s_refuted["cells"]:
+        if c["label"] == "h_sq":
+            c["hole_kind"] = "filled"
+            c["proved_bit"] = False
+            c["refuted_bit"] = True
+            c["counterexample"] = {"a": "0", "b": "0"}
+    joined = merge_sheet_lattice(s_proved, s_refuted)
+    h_sq_joined = next(c for c in joined["cells"] if c["label"] == "h_sq")
+    assert h_sq_joined["proved_bit"] is True
+    assert h_sq_joined["refuted_bit"] is True
+    assert h_sq_joined["lattice"] == "contradiction"
+    assert h_sq_joined["counterexample"] == {"a": "0", "b": "0"}

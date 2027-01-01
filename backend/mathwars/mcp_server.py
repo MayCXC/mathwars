@@ -307,18 +307,6 @@ def execute_dag_step(
         )
         err_msgs = {d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
         full_ver = ver.verified
-        if not full_ver and ver.kernel_available:
-            strict_ver = verifier.verify(
-                theorem_name=sequent["theorem_name"],
-                theorem_signature=sequent["theorem_signature"],
-                tactic_body=compiled.tactic_body,
-                line_to_fitch_id=compiled.line_to_fitch_id,
-                allow_sorry=False,
-            )
-            if strict_ver.verified:
-                ver = strict_ver
-                full_ver = True
-                err_msgs = {}
         if ver.kernel_available or err_msgs:
             mark_sheet_kernel_verified(
                 child_sheet,
@@ -469,6 +457,64 @@ def build_mcp_server(
         if seq is None:
             return json.dumps({"error": f"Unknown sequent_id: {sequent_id}"})
         return json.dumps(seq, indent=2)
+
+    @mcp.tool()
+    def probe_sheet(
+        sequent_id: str,
+        op_sexpr: str = "",
+        parent_state_id: str = "",
+        focus_cell_id: str = "",
+        symbol_query: str = "",
+    ) -> str:
+        """Statelessly probe a speculative `@op` on a Proof-DAG `state_id` (computing the 2x2 `(proved_bit, refuted_bit)` lattice, 3-state `hole_kind`, warm `lean-beam` goals, `Try this:` code actions, and workspace symbols) WITHOUT committing a Proof-DAG node."""
+        seq = store.get_sequent(sequent_id)
+        if seq is None:
+            return json.dumps({"error": f"Unknown sequent_id: {sequent_id}"})
+        try:
+            parent = store.get_proof_node(parent_state_id) if parent_state_id else store.ensure_root_proof_node(seq)
+            if parent is None:
+                parent = store.ensure_root_proof_node(seq)
+            sheet = Sheet.from_dict(parent["sheet"])
+            if op_sexpr.strip():
+                sheet = reduce_sheet(sheet, parse_level2_op(op_sexpr))
+            compiled = sheet_to_lean(sheet)
+            focus_line: int | None = None
+            if focus_cell_id:
+                for ln_no, cid in compiled.line_to_fitch_id.items():
+                    if cid == focus_cell_id:
+                        focus_line = ln_no
+                        break
+            ver = verifier.probe_draft_sheet(
+                theorem_name=seq["theorem_name"],
+                theorem_signature=seq["theorem_signature"],
+                tactic_body=compiled.tactic_body,
+                line_to_fitch_id=compiled.line_to_fitch_id,
+                focus_body_line=focus_line,
+            )
+            err_msgs = {
+                d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id
+            }
+            if ver.kernel_available or err_msgs:
+                mark_sheet_kernel_verified(
+                    sheet,
+                    error_fitch_ids=set(err_msgs.keys()),
+                    error_messages=err_msgs,
+                    full_verified=ver.verified,
+                )
+            sheet_dict = sheet.to_dict()
+            return json.dumps(
+                {
+                    "parent_state_id": parent["state_id"],
+                    "lean_body": compiled.tactic_body,
+                    "sheet": sheet_dict,
+                    "focus_cell": next((c for c in sheet_dict["cells"] if c["id"] == focus_cell_id), None),
+                    "verification": ver.to_dict(),
+                    "symbols": verifier.list_workspace_symbols(symbol_query) if symbol_query else [],
+                },
+                indent=2,
+            )
+        except Exception as exc:
+            return json.dumps({"error": str(exc)})
 
     @mcp.tool()
     def step_proof_dag(

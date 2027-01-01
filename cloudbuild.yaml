@@ -1,5 +1,5 @@
 # Reproducible Google Cloud Build CI/CD pipeline:
-# Builds OCI image (Flutter WASM + Lean 4 v4.37.1 + Python backend) -> Artifact Registry -> Cloud Run
+# Builds OCI image (Dragology SVG frontend + Lean 4 v4.37.1 + lean-beam + Python backend) -> Artifact Registry -> Cloud Run
 substitutions:
   _REGION: us-central1
   _REPO: mathwars
@@ -42,7 +42,7 @@ steps:
       - --cpu=2
       - --concurrency=20
       - --max-instances=4
-      - --set-env-vars=MATHWARS_STORAGE=firestore,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},MATHWARS_USE_BWRAP=false
+      - --set-env-vars=MATHWARS_STORAGE=firestore,GOOGLE_CLOUD_PROJECT=${PROJECT_ID}
       - --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest
 
 images:
