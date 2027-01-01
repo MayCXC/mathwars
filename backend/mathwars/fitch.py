@@ -182,8 +182,14 @@ def _rule_to_lean_tactic(line: FitchLine) -> str:
         "simp?",
     ):
         return rule
-    if raw_rule.startswith(("exact ", "apply ", "rw ", "simp ", "refine ", "intro ", "rcases ", "cases ")):
+    if (
+        raw_rule.startswith(("exact ", "apply ", "rw ", "simp ", "refine ", "intro ", "rcases ", "cases ", "first "))
+        or ";" in raw_rule
+    ):
         return raw_rule
+    if rule.startswith(("exists ", "use ")):
+        witness_expr = raw_rule.split(None, 1)[1].strip()
+        return f"exact ⟨{witness_expr}, by first | rfl | omega | grind | decide⟩"
     if rule in ("reit", "reiterate", "exact"):
         return f"exact {refs[0]}" if refs else "assumption"
     if rule in ("→e", "->e", "mp", "modus ponens"):
@@ -214,17 +220,17 @@ def _rule_to_lean_tactic(line: FitchLine) -> str:
         return "rfl"
     if rule in ("apply",):
         return f"apply {refs[0]}" if refs else "assumption"
-    if rule in ("exists", "∃i"):
+    if rule in ("exists", "∃i", "use"):
         if len(refs) >= 2:
             return f"exact ⟨{refs[0]}, {refs[1]}⟩"
         if len(refs) == 1:
-            return f"refine ⟨{refs[0]}, ?_⟩"
+            return f"exact ⟨{refs[0]}, by first | rfl | omega | grind | decide⟩"
         return "assumption"
     if refs:
         return f"exact {' '.join(refs)}"
     if rule == "have":
         return "sorry"
-    return "omega"
+    return "first | omega | grind"
 
 
 def _emit_scope(
@@ -275,6 +281,31 @@ def _emit_scope(
                 i += 1
                 continue
 
+            if node.kind == "case" and node.split_expr.startswith("rcases:"):
+                or_hyp = node.split_expr.split(":", 1)[1].strip() or "h"
+                left_var = node.assumptions[0].label.strip() if node.assumptions else "hl"
+                right_node: FitchScope | None = None
+                if i + 1 < len(items) and isinstance(items[i + 1], FitchScope) and items[i + 1].kind == "case":
+                    right_node = items[i + 1]
+                    i += 1
+                right_var = right_node.assumptions[0].label.strip() if (right_node and right_node.assumptions) else "hr"
+                out_lines.append(f"{pad}rcases {or_hyp} with {left_var or 'hl'} | {right_var or 'hr'}")
+                line_map[len(out_lines)] = node.assumptions[0].id if node.assumptions else node.id
+                out_lines.append(f"{pad}·")
+                for sub_it in node.items:
+                    _emit_scope(FitchScope(id=node.id, kind="root", items=[sub_it]), indent + 2, out_lines, line_map)
+                if right_node is not None:
+                    out_lines.append(f"{pad}·")
+                    for sub_it in right_node.items:
+                        _emit_scope(
+                            FitchScope(id=right_node.id, kind="root", items=[sub_it]),
+                            indent + 2,
+                            out_lines,
+                            line_map,
+                        )
+                i += 1
+                continue
+
             if node.kind == "case" and node.split_expr.strip():
                 # Pair adjacent case scopes into `by_cases`
                 case_var = node.assumptions[0].label.strip() if node.assumptions else "hc"
@@ -289,7 +320,29 @@ def _emit_scope(
                 i += 1
                 continue
 
-            # Nested subproof or by_contra
+            # Closed intermediate subordinate proof `[| h : A ... | hb : B]` followed by outer items:
+            # emit `have sub_<id> : (A) → (B) := by` so outer lines can cite/apply `sub_<id>` ("eat itself")!
+            if (
+                node.kind == "subproof"
+                and i < len(items) - 1
+                and len(node.assumptions) >= 1
+                and len(node.items) >= 1
+                and isinstance(node.items[-1], FitchLine)
+            ):
+                last_ln = node.items[-1]
+                ant_chain = " → ".join(f"({a.formula.strip()})" for a in node.assumptions)
+                imp_type = f"{ant_chain} → ({last_ln.formula.strip()})"
+                sub_name = f"sub_{node.id}"
+                out_lines.append(f"{pad}have {sub_name} : {imp_type} := by")
+                line_map[len(out_lines)] = node.assumptions[0].id
+                _emit_scope(node, indent + 2, out_lines, line_map)
+                if last_ln.kind != "goal" and last_ln.label.strip():
+                    out_lines.append(f"{pad}  exact {last_ln.label.strip()}")
+                    line_map[len(out_lines)] = last_ln.id
+                i += 1
+                continue
+
+            # Open-to-end nested subproof or by_contra
             _emit_scope(node, indent, out_lines, line_map)
             i += 1
             continue
@@ -322,7 +375,10 @@ def _emit_scope(
 
         tac = _rule_to_lean_tactic(node)
         is_last = (i == len(items) - 1) and node.kind == "goal"
-        if node.kind == "goal" or (is_last and not node.label.strip()):
+        if node.rule.strip().lower() in ("∃e", "existselim") or tac.startswith("rcases "):
+            out_lines.append(f"{pad}{tac}")
+            line_map[len(out_lines)] = node.id
+        elif node.kind == "goal" or (is_last and not node.label.strip()):
             # Final closing tactic for this scope
             out_lines.append(f"{pad}{tac}")
             line_map[len(out_lines)] = node.id
@@ -359,6 +415,41 @@ _INDUCTION_RE = re.compile(r"^induction\s+([A-Za-z0-9_']+)\s+with$")
 _CASE_BRANCH_RE = re.compile(r"^\|\s*([A-Za-z0-9_']+)\s*(.*?)\s*=>\s*(.*)$")
 
 
+def iter_lean_binders(binders_str: str, *, include_implicit: bool = True) -> list[tuple[str, str]]:
+    """Scan balanced `(names : Type)` and optional `{names : Type}` binders (supporting nested parens in `Type`)."""
+    out: list[tuple[str, str]] = []
+    allowed_open = "({" if include_implicit else "("
+    n = len(binders_str)
+    i = 0
+    while i < n:
+        ch = binders_str[i]
+        if ch not in allowed_open:
+            i += 1
+            continue
+        close_ch = ")" if ch == "(" else "}"
+        depth = 0
+        j = i
+        colon_pos = -1
+        while j < n:
+            c = binders_str[j]
+            if c in "([{⟨":
+                depth += 1
+            elif c in ")]}⟩":
+                depth -= 1
+                if depth == 0 and c == close_ch:
+                    break
+            elif c == ":" and depth == 1 and colon_pos < 0:
+                colon_pos = j
+            j += 1
+        if colon_pos > i + 1 and j < n:
+            names = binders_str[i + 1 : colon_pos].strip()
+            typ = binders_str[colon_pos + 1 : j].strip()
+            if names and typ:
+                out.append((names, typ))
+        i = j + 1
+    return out
+
+
 def _extract_premises_from_signature(signature: str) -> tuple[list[FitchLine], str]:
     """Parse `(h1 : P) (x : Nat) : Goal` into premise FitchLines and goal string."""
     premises: list[FitchLine] = []
@@ -378,9 +469,7 @@ def _extract_premises_from_signature(signature: str) -> tuple[list[FitchLine], s
     goal_str = s[goal_colon + 1 :].strip() if goal_colon >= 0 else s
     goal_str = re.sub(r":=\s*by.*$", "", goal_str).strip()
 
-    for idx, m in enumerate(re.finditer(r"\(([^():]+?)\s*:\s*([^()]+?)\)", binders_str)):
-        names = m.group(1).strip()
-        typ = m.group(2).strip()
+    for idx, (names, typ) in enumerate(iter_lean_binders(binders_str, include_implicit=False)):
         premises.append(
             FitchLine(
                 id=f"p{idx}",

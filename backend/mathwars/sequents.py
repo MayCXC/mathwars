@@ -45,6 +45,25 @@ class SequentSpec:
         canonical = f"theorem {self.theorem_name} {self.theorem_signature}"
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
+    @property
+    def seed_hash(self) -> str:
+        payload = "|".join(
+            [
+                self.id,
+                self.theory,
+                str(self.tier),
+                self.title,
+                self.polarity,
+                self.prompt,
+                self.theorem_name,
+                self.theorem_signature,
+                self.repl_expression,
+                "\n".join(self.hints),
+                self.starter_lean,
+            ]
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
     def starter_fitch(self) -> FitchScope:
         return lean_to_fitch(self.starter_lean or "  -- build derivation", theorem_signature=self.theorem_signature)
 
@@ -67,7 +86,10 @@ class SequentSpec:
             "theorem_signature": self.theorem_signature,
             "signature_math_json": expr_to_mathjson(self.theorem_signature),
             "challenge_sha256": self.challenge_sha256,
+            "seed_hash": self.seed_hash,
             "repl_expression": self.repl_expression,
+            "solve_count": 0,
+            "solution_count": 0,
             "solved": solved,
         }
 

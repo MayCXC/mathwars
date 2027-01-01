@@ -336,50 +336,146 @@ def test_pydantic_settings_and_native_genai_env_precedence(monkeypatch) -> None:
     assert svc_both._get_client()._api_client.api_key == "test-google-key"
 
 
-def test_curated_catalog_vs_runtime_persistence_and_ascii_mathjson_compilation(tmp_path: Path) -> None:
+def test_unified_sequent_persistence_aggregates_and_fitch_scope_compilation(tmp_path: Path) -> None:
     from mathwars.mathjson import expr_to_mathjson, mathjson_to_lean
     from mathwars.sheet import Sheet, sheet_to_lean
 
-    # 1. Curated Sequents are served directly from code without writing dual copies into the `sequents` table
-    store = MathWarsStore(backend="sqlite", sqlite_path=tmp_path / "split.db", embedding_dim=64)
-    assert len(store.list_sequents()) == 12
-    assert store._conn is not None
-    db_count = store._conn.execute("SELECT COUNT(*) FROM sequents").fetchone()[0]
-    assert db_count == 0
+    # 1. All Sequents (initial seeds & runtime custom) persist uniformly in `sequents` and aggregate `(solve_count, solution_count)`
+    client = _make_test_client(tmp_path)
+    r_before = client.get("/api/sequents/fitch_hypothetical_syllogism").json()
+    assert r_before["solution_count"] >= 2
+    assert r_before["solve_count"] >= 2
 
-    # Runtime custom Sequents DO persist in the `sequents` store
-    store.save_sequent(
-        {
-            "id": "custom_test_1",
-            "theory": "Number Theory",
-            "tier": 1,
-            "title": "Custom Reflexivity",
-            "polarity": "prove",
-            "prompt": "Prove n = n.",
-            "theorem_name": "custom_refl",
-            "theorem_signature": "(n : Nat) : n = n",
-            "starter_lean": "",
-        }
+    # Submitting a new distinct solution increments both `solution_count` and `solve_count` on the Sequent entity
+    r_sub = client.post(
+        "/api/proof/submit",
+        json={
+            "sequent_id": "fitch_hypothetical_syllogism",
+            "lean_body": "  intro p\n  apply hqr\n  exact hpq p",
+            "author_label": "AggregatorTest",
+        },
     )
-    assert store._conn.execute("SELECT COUNT(*) FROM sequents").fetchone()[0] == 1
-    assert len(store.list_sequents()) == 13
+    assert r_sub.status_code == 200 and r_sub.json()["accepted"] is True
+    r_after = client.get("/api/sequents/fitch_hypothetical_syllogism").json()
+    assert r_after["solve_count"] == r_before["solve_count"] + 1
+    assert r_after["solution_count"] == r_before["solution_count"] + 1
 
-    # 2. Normative MathJSON -> Lean 4 projection handles squares `(a - b)^2` and right-associative `Implies`
+    # 2. Balanced Lean binder parsing preserves nested-paren premises `(h : P ∧ (Q ∨ R))`
+    r_dist = client.get("/api/sequents/fitch_and_dist_or").json()
+    dist_hyps = [c for c in r_dist["starter_sheet"]["cells"] if c["role"] == "hypothesis"]
+    assert len(dist_hyps) == 1 and dist_hyps[0]["label"] == "h" and "∨" in dist_hyps[0]["formula"]
+
+    # Normative MathJSON -> Lean 4 projection handles squares `(a - b)^2` and right-associative `Implies`
     assert mathjson_to_lean(expr_to_mathjson("0 <= (a - b)^2")) == "0 ≤ (a - b) * (a - b)"
     assert mathjson_to_lean(expr_to_mathjson("(P -> Q) -> R")) == "(P → Q) → R"
     assert mathjson_to_lean(expr_to_mathjson("a - (b - c)")) == "a - (b - c)"
 
-    # 3. Unjustified intermediate claims compile to `sorry` open holes (never bogus `omega` errors)
-    s = Sheet.from_dict(
+    # 3. Closed intermediate subproofs, sibling `∨E` case bars, and `IndBase`/`IndStep` bars compile cleanly to Lean 4
+    s_or = Sheet.from_dict(
         {
-            "theorem_name": "sequent_am_gm",
-            "theorem_signature": "(a b : Int) : 2 * a * b ≤ a * a + b * b",
-            "goal_formula": "2 * a * b ≤ a * a + b * b",
+            "theorem_name": "sequent_and_dist_or",
+            "theorem_signature": "{P Q R : Prop} (h : P ∧ (Q ∨ R)) : (P ∧ Q) ∨ (P ∧ R)",
+            "goal_formula": "(P ∧ Q) ∨ (P ∧ R)",
             "cells": [
-                {"id": "c1", "depth": 0, "role": "claim", "label": "h1", "formula": "0 <= (a - b)^2", "rule": "?"},
-                {"id": "g1", "depth": 0, "role": "goal", "formula": "2 * a * b <= a^2 + b^2", "rule": "?"},
+                {
+                    "id": "c1",
+                    "depth": 0,
+                    "role": "claim",
+                    "label": "hp",
+                    "formula": "P",
+                    "rule": "∧E1",
+                    "refs": ["h"],
+                    "tactic": "exact h.1",
+                },
+                {
+                    "id": "c2",
+                    "depth": 0,
+                    "role": "claim",
+                    "label": "hqr",
+                    "formula": "Q ∨ R",
+                    "rule": "∧E2",
+                    "refs": ["h"],
+                    "tactic": "exact h.2",
+                },
+                {
+                    "id": "h_cl",
+                    "depth": 1,
+                    "role": "hypothesis",
+                    "label": "hq",
+                    "formula": "Q",
+                    "rule": "CaseLeft",
+                    "refs": ["hqr"],
+                },
+                {
+                    "id": "g_cl",
+                    "depth": 1,
+                    "role": "goal",
+                    "formula": "(P ∧ Q) ∨ (P ∧ R)",
+                    "rule": "∨I1",
+                    "tactic": "exact Or.inl ⟨hp, hq⟩",
+                },
+                {
+                    "id": "h_cr",
+                    "depth": 1,
+                    "role": "hypothesis",
+                    "label": "hr",
+                    "formula": "R",
+                    "rule": "CaseRight",
+                    "refs": ["hqr"],
+                },
+                {
+                    "id": "g_cr",
+                    "depth": 1,
+                    "role": "goal",
+                    "formula": "(P ∧ Q) ∨ (P ∧ R)",
+                    "rule": "∨I2",
+                    "tactic": "exact Or.inr ⟨hp, hr⟩",
+                },
             ],
         }
     )
-    compiled = sheet_to_lean(s)
-    assert "have h1 : 0 ≤ (a - b) * (a - b) := by sorry" in compiled.tactic_body
+    # Verify sibling-bar isolation: `hr` branch cannot illegally cite `hq` from sibling branch!
+    s_leak = Sheet.from_dict(
+        {
+            **s_or.to_dict(),
+            "cells": [
+                *s_or.to_dict()["cells"][:5],
+                {
+                    "id": "g_leak",
+                    "depth": 1,
+                    "role": "goal",
+                    "formula": "(P ∧ Q) ∨ (P ∧ R)",
+                    "rule": "Reit",
+                    "refs": ["hq"],
+                },
+            ],
+        }
+    )
+    assert "Discharged subordinate proof" in s_leak.cells[-1].scope_error
+    comp_or = sheet_to_lean(s_or)
+    assert "rcases hqr with hq | hr" in comp_or.tactic_body
+
+    # Closed intermediate subordinate bar `[| ha : A ... | hb : B]` compiles to `have sub_s_ha : (A) → (B) := by`
+    s_closed_sub = Sheet.from_dict(
+        {
+            "theorem_name": "t_sub",
+            "theorem_signature": "{P Q : Prop} (hpq : P → Q) (hp : P) : Q",
+            "goal_formula": "Q",
+            "cells": [
+                {"id": "ha", "depth": 1, "role": "hypothesis", "label": "x", "formula": "P", "rule": "Hypothesis"},
+                {
+                    "id": "hb",
+                    "depth": 1,
+                    "role": "claim",
+                    "label": "y",
+                    "formula": "Q",
+                    "rule": "→E",
+                    "refs": ["hpq", "x"],
+                },
+                {"id": "g", "depth": 0, "role": "goal", "formula": "Q", "rule": "→E", "tactic": "exact sub_s_ha hp"},
+            ],
+        }
+    )
+    comp_sub = sheet_to_lean(s_closed_sub)
+    assert "have sub_s_ha : (P) → (Q) := by" in comp_sub.tactic_body
+    assert "exact sub_s_ha hp" in comp_sub.tactic_body

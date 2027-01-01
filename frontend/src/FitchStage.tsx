@@ -129,12 +129,17 @@ function computeFitchBarSpans(visCells: SheetCell[]): BarSpan[] {
         let lastHyp: number | null = null;
         let seenBodyAtD = false;
         while (i < visCells.length && visCells[i].depth >= d) {
+          if (visCells[i].depth === d && visCells[i].role === "hypothesis" && seenBodyAtD) {
+            break;
+          }
           if (visCells[i].depth === d) {
             if (visCells[i].role === "hypothesis" && !seenBodyAtD) {
               lastHyp = i;
             } else {
               seenBodyAtD = true;
             }
+          } else {
+            seenBodyAtD = true;
           }
           i++;
         }
@@ -477,12 +482,9 @@ export function FitchStage({
                 };
                 return d.fixed(previewState).onDrop(commitState).withFloating();
               }
-              const base = d
+              return d
                 .dropTarget(m.targetNodeId!, commitState, { boundsState: hiState })
                 .withFloating();
-              return m.continueNodeId
-                ? base.withChaining({ draggedId: m.continueNodeId, transition: 180 })
-                : base;
             });
             const far = d.fixed(hiState).onDrop(state).withFloating();
             return d.closest(specs).withBranchTransition(150).whenFar(far);
@@ -751,6 +753,16 @@ export function FitchStage({
                 pointerEvents="none"
               />
 
+              <rect
+                dragologyKey="num-grip"
+                x={0}
+                y={4}
+                width={NUM_COL_W + 4}
+                height={Math.max(16, rowHeight - 8)}
+                fill="transparent"
+                style={rowOutlineDrag ? { cursor: "grab" } : undefined}
+              />
+
               <text
                 dragologyKey="numeral"
                 x={NUM_COL_W - 2}
@@ -759,7 +771,7 @@ export function FitchStage({
                 fontSize={13.5}
                 fontFamily='"STIX Two Text", serif'
                 fill={pal.faint}
-                style={rowOutlineDrag ? { cursor: "grab" } : undefined}
+                pointerEvents="none"
               >
                 {visIdx + 1}
               </text>

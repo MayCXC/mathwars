@@ -20,6 +20,7 @@ import {
   type LiveRowProbeFeedback,
 } from "./FitchStage";
 import {
+  computeInductionAction,
   computeRootConnectiveAction,
   computeRuleApplications,
   isCellOpenHole,
@@ -110,6 +111,9 @@ const _TACTIC_PREFIXES = [
   "by_contra",
   "by_cases ",
   "induction ",
+  "exists ",
+  "use ",
+  "first ",
 ];
 
 const _FITCH_RULES = new Set([
@@ -158,6 +162,14 @@ function parseJustificationSpec(citeRaw: string): {
   if (_BARE_TACTIC_WORDS.has(low)) {
     const prettyRule = cite.endsWith("?") ? cite : cite[0].toUpperCase() + cite.slice(1);
     return { rule: prettyRule, refs: [], tactic: low };
+  }
+  if (low.startsWith("exists ") || low.startsWith("use ")) {
+    const witnessExpr = cite.split(/\s+/).slice(1).join(" ").trim();
+    return {
+      rule: "∃I",
+      refs: [witnessExpr],
+      tactic: `exact ⟨${witnessExpr}, by first | rfl | omega | grind | decide⟩`,
+    };
   }
   if (_TACTIC_PREFIXES.some((p) => low.startsWith(p)) || cite.includes(";")) {
     const headWord = cite.split(/\s+/)[0] || "Tactic";
@@ -466,10 +478,12 @@ export function App() {
         setActiveStateId(res.node.state_id);
         setOptimisticCells(null);
         if (res.auto_solved || res.node.verification?.verified) {
-          setActiveSequent((prev) => (prev ? { ...prev, solved: true } : prev));
-          setSequents((prev) =>
-            prev.map((s) => (s.id === activeSequent.id ? { ...s, solved: true } : s)),
-          );
+          const [freshDetail, freshList] = await Promise.all([
+            getSequent(activeSequent.id),
+            listSequents(),
+          ]);
+          setActiveSequent(freshDetail);
+          setSequents(freshList);
           await loadSolutionsIfUnlocked(activeSequent.id);
         }
       } catch (err: unknown) {
@@ -923,13 +937,27 @@ export function App() {
               <h1>{activeSequent.title}</h1>
               <p className="sequent-statement">{activeSequent.prompt}</p>
               <div
-                className="sequent-judgment-line"
-                dangerouslySetInnerHTML={{
-                  __html: renderKatexInline(
-                    theoremSignatureToLatex(activeSequent.theorem_signature),
-                  ),
+                style={{
+                  display: "flex",
+                  alignItems: "baseline",
+                  justifyContent: "space-between",
+                  gap: "1rem",
+                  flexWrap: "wrap",
                 }}
-              />
+              >
+                <div
+                  className="sequent-judgment-line"
+                  dangerouslySetInnerHTML={{
+                    __html: renderKatexInline(
+                      theoremSignatureToLatex(activeSequent.theorem_signature),
+                    ),
+                  }}
+                />
+                <span style={{ fontSize: "0.84rem", color: "var(--ink-muted)" }}>
+                  Tier {activeSequent.tier} · {activeSequent.solution_count ?? 0} solutions ·{" "}
+                  {activeSequent.solve_count ?? 0} solvers
+                </span>
+              </div>
             </header>
 
             {(parentNode || siblingIds.length > 1 || childIds.length > 0) && (
@@ -1050,6 +1078,27 @@ export function App() {
                 >
                   + assume
                 </button>
+                {(() => {
+                  const cellsNow = optimisticCells ?? activeNode.sheet.cells;
+                  const natDom = cellsNow.find(
+                    (c) => c.role === "domain" && c.domain?.sort === "NaturalNumbers",
+                  );
+                  const hasOpenAt0 = cellsNow.some((c) => isCellOpenHole(c) && c.depth === 0);
+                  if (!natDom?.domain?.var || !hasOpenAt0) return null;
+                  const vName = natDom.domain.var;
+                  return (
+                    <button
+                      type="button"
+                      className="quiet-action"
+                      onClick={() => {
+                        const act = computeInductionAction(cellsNow, vName);
+                        if (act) handleCommitCells(act.nextCells);
+                      }}
+                    >
+                      + induct {vName}
+                    </button>
+                  );
+                })()}
                 {activeNode.sheet.cells.some((c) => isCellOpenHole(c)) && (
                   <button
                     type="button"
@@ -1271,6 +1320,24 @@ export function App() {
                       <em style={{ color: "var(--ink-muted)" }}>{g.userName}: </em>
                     ) : null}
                     ⊢ {g.target}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {activeSequent.hints.length > 0 && !activeNode.verification?.verified && (
+              <div className="margin-section">
+                <div className="margin-label">Notes</div>
+                {activeSequent.hints.map((hint, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      fontSize: "0.86rem",
+                      color: "var(--ink-muted)",
+                      marginBottom: "0.35rem",
+                    }}
+                  >
+                    {hint}
                   </div>
                 ))}
               </div>

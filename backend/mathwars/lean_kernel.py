@@ -403,7 +403,7 @@ class LeanKernelVerifier:
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=min(14.0, self.timeout_s),
+                timeout=max(25.0, self.timeout_s),
                 check=False,
             )
             if sync_p.returncode != 0 or not sync_p.stdout.strip():
@@ -950,7 +950,7 @@ class LeanKernelVerifier:
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=min(12.0, self.timeout_s),
+                    timeout=max(25.0, self.timeout_s),
                     check=False,
                 )
                 if sync_p.returncode != 0 or not sync_p.stdout.strip():

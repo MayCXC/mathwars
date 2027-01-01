@@ -34,8 +34,6 @@ from .ranking import (
 from .sequents import CURATED_SEQUENTS
 from .sheet import lean_to_sheet, merge_sheet_lattice, sheet_to_lean
 
-_CURATED_BY_ID = {spec.id: spec for spec in CURATED_SEQUENTS}
-
 
 class MathWarsStore:
     """Thread-safe persistence + Proof-DAG CRDT + RACE/RM3/MMR ranking service."""
@@ -74,6 +72,7 @@ class MathWarsStore:
             self._init_sqlite_schema()
 
         self._density_sketch = self._load_density_sketch()
+        self._bootstrap_seed_sequents()
 
     def _init_sqlite_schema(self) -> None:
         assert self._conn is not None
@@ -135,11 +134,12 @@ class MathWarsStore:
             if doc.exists:
                 return RaceSketch.from_dict(doc.to_dict(), lsh=self.lsh)
             return RaceSketch(self.lsh)
-        assert self._conn is not None
-        row = self._conn.execute("SELECT payload_json FROM global_sketches WHERE key = 'solver_density'").fetchone()
-        if row:
-            return RaceSketch.from_dict(json.loads(row["payload_json"]), lsh=self.lsh)
-        return RaceSketch(self.lsh)
+        with self._lock:
+            assert self._conn is not None
+            row = self._conn.execute("SELECT payload_json FROM global_sketches WHERE key = 'solver_density'").fetchone()
+            if row:
+                return RaceSketch.from_dict(json.loads(row["payload_json"]), lsh=self.lsh)
+            return RaceSketch(self.lsh)
 
     def _save_density_sketch(self) -> None:
         data = self._density_sketch.to_dict()
@@ -147,47 +147,85 @@ class MathWarsStore:
         if self.backend == "firestore":
             self._fs_col("global_sketches").document("solver_density").set(data)
             return
-        assert self._conn is not None
-        self._conn.execute(
-            "INSERT INTO global_sketches(key, payload_json, updated_at) VALUES ('solver_density', ?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
-            (json.dumps(data), now),
-        )
-        self._conn.commit()
+        with self._lock:
+            assert self._conn is not None
+            self._conn.execute(
+                "INSERT INTO global_sketches(key, payload_json, updated_at) VALUES ('solver_density', ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                (json.dumps(data), now),
+            )
+            self._conn.commit()
 
-    # --- Sequents (Static Code Catalog `CURATED_SEQUENTS` + Runtime Custom Sequents in Store) ---
+    # --- Sequents (Uniform Arena Entities in Firestore / SQLite with Aggregated Stats) ---
+
+    def _bootstrap_seed_sequents(self) -> None:
+        """Upsert initial seed Sequents into `sequents` while preserving live aggregated counts."""
+        existing_by_id = {s["id"]: s for s in self.list_sequents()}
+        for spec in CURATED_SEQUENTS:
+            cur = existing_by_id.get(spec.id)
+            if cur is None or cur.get("seed_hash") != spec.seed_hash:
+                fresh = spec.to_detail(solved=False)
+                if cur is not None:
+                    fresh["solve_count"] = int(cur.get("solve_count", 0))
+                    fresh["solution_count"] = int(cur.get("solution_count", 0))
+                    if "created_at" in cur:
+                        fresh["created_at"] = cur["created_at"]
+                self.save_sequent(fresh)
+
+    def _refresh_sequent_aggregates(self, sequent_id: str, raw_sols: list[dict[str, Any]] | None = None) -> None:
+        """Recompute and persist `(solve_count, solution_count)` on `sequents/{sequent_id}`."""
+        sols = raw_sols if raw_sols is not None else self._list_raw_solutions(sequent_id)
+        solution_count = len(sols)
+        unique_solvers = {str(sid) for s in sols for sid in (s.get("solver_ids") or ()) if sid}
+        solve_count = len(unique_solvers) if unique_solvers else sum(int(s.get("solver_count", 1)) for s in sols)
+        if self.backend == "firestore":
+            ref = self._fs_col("sequents").document(sequent_id)
+            if ref.get().exists:
+                ref.update({"solve_count": solve_count, "solution_count": solution_count})
+            return
+        with self._lock:
+            assert self._conn is not None
+            row = self._conn.execute("SELECT payload_json FROM sequents WHERE id = ?", (sequent_id,)).fetchone()
+            if row:
+                doc = json.loads(row["payload_json"])
+                doc["solve_count"] = solve_count
+                doc["solution_count"] = solution_count
+                self._conn.execute(
+                    "UPDATE sequents SET payload_json = ? WHERE id = ?",
+                    (json.dumps(doc), sequent_id),
+                )
+                self._conn.commit()
 
     def list_sequents(self, *, solver_id: str | None = None) -> list[dict[str, Any]]:
         solved_set = set(self.get_solver(solver_id)["solved_sequents"]) if solver_id else set()
-        docs: list[dict[str, Any]] = [spec.to_detail(solved=(spec.id in solved_set)) for spec in CURATED_SEQUENTS]
         if self.backend == "firestore":
-            custom_docs = [d.to_dict() for d in self._fs_col("sequents").stream()]
+            docs = [d.to_dict() for d in self._fs_col("sequents").stream()]
         else:
-            assert self._conn is not None
-            rows = self._conn.execute("SELECT payload_json FROM sequents ORDER BY created_at ASC").fetchall()
-            custom_docs = [json.loads(r["payload_json"]) for r in rows]
-        for d in custom_docs:
-            if d.get("id") in _CURATED_BY_ID:
-                continue
+            with self._lock:
+                assert self._conn is not None
+                rows = self._conn.execute("SELECT payload_json FROM sequents ORDER BY created_at ASC").fetchall()
+                docs = [json.loads(r["payload_json"]) for r in rows]
+        for d in docs:
+            d.setdefault("solve_count", 0)
+            d.setdefault("solution_count", 0)
             d["solved"] = d["id"] in solved_set
-            docs.append(d)
         docs.sort(key=lambda s: (int(s.get("tier", 1)), s.get("theory", ""), s.get("id", "")))
         return docs
 
     def get_sequent(self, sequent_id: str, *, solver_id: str | None = None) -> dict[str, Any] | None:
         solved_set = set(self.get_solver(solver_id)["solved_sequents"]) if solver_id else set()
-        curated_spec = _CURATED_BY_ID.get(sequent_id)
-        if curated_spec is not None:
-            data: dict[str, Any] | None = curated_spec.to_detail(solved=(sequent_id in solved_set))
-        elif self.backend == "firestore":
+        if self.backend == "firestore":
             doc = self._fs_col("sequents").document(sequent_id).get()
             data = doc.to_dict() if doc.exists else None
         else:
-            assert self._conn is not None
-            row = self._conn.execute("SELECT payload_json FROM sequents WHERE id = ?", (sequent_id,)).fetchone()
-            data = json.loads(row["payload_json"]) if row else None
+            with self._lock:
+                assert self._conn is not None
+                row = self._conn.execute("SELECT payload_json FROM sequents WHERE id = ?", (sequent_id,)).fetchone()
+                data = json.loads(row["payload_json"]) if row else None
         if data is None:
             return None
+        data.setdefault("solve_count", 0)
+        data.setdefault("solution_count", 0)
         if isinstance(data.get("starter_sheet"), dict) and "lattice_summary" not in data["starter_sheet"]:
             from .sheet import Sheet
 
@@ -199,10 +237,9 @@ class MathWarsStore:
         return data
 
     def save_sequent(self, seq_dict: dict[str, Any]) -> dict[str, Any]:
-        """Persist a runtime user/Gemini-authored custom Sequent (curated Sequents live in code)."""
-        if seq_dict.get("id") in _CURATED_BY_ID:
-            self.ensure_root_proof_node(seq_dict)
-            return seq_dict
+        """Persist a Sequent document uniformly in Firestore / SQLite."""
+        seq_dict.setdefault("solve_count", 0)
+        seq_dict.setdefault("solution_count", 0)
         with self._lock:
             now = time.time()
             if self.backend == "firestore":
@@ -257,19 +294,20 @@ class MathWarsStore:
         if self.backend == "firestore":
             doc = self._fs_col("proof_nodes").document(state_id).get()
             return self._normalize_loaded_node(doc.to_dict()) if doc.exists else None
-        assert self._conn is not None
-        row = self._conn.execute(
-            "SELECT visits, value_sum, children_json, payload_json, created_at FROM proof_nodes WHERE state_id = ?",
-            (state_id,),
-        ).fetchone()
-        if not row:
-            return None
-        payload = json.loads(row["payload_json"])
-        payload["visits"] = int(row["visits"])
-        payload["value_sum"] = round(float(row["value_sum"]), 4)
-        payload["children_ids"] = json.loads(row["children_json"])
-        payload["created_at"] = float(row["created_at"])
-        return self._normalize_loaded_node(payload)
+        with self._lock:
+            assert self._conn is not None
+            row = self._conn.execute(
+                "SELECT visits, value_sum, children_json, payload_json, created_at FROM proof_nodes WHERE state_id = ?",
+                (state_id,),
+            ).fetchone()
+            if not row:
+                return None
+            payload = json.loads(row["payload_json"])
+            payload["visits"] = int(row["visits"])
+            payload["value_sum"] = round(float(row["value_sum"]), 4)
+            payload["children_ids"] = json.loads(row["children_json"])
+            payload["created_at"] = float(row["created_at"])
+            return self._normalize_loaded_node(payload)
 
     def list_proof_nodes(self, sequent_id: str) -> list[dict[str, Any]]:
         if self.backend == "firestore":
@@ -279,21 +317,22 @@ class MathWarsStore:
             ]
             docs.sort(key=lambda x: float(x.get("created_at", 0.0)))
             return docs
-        assert self._conn is not None
-        rows = self._conn.execute(
-            "SELECT visits, value_sum, children_json, payload_json, created_at FROM proof_nodes "
-            "WHERE sequent_id = ? ORDER BY created_at ASC",
-            (sequent_id,),
-        ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            p = json.loads(r["payload_json"])
-            p["visits"] = int(r["visits"])
-            p["value_sum"] = round(float(r["value_sum"]), 4)
-            p["children_ids"] = json.loads(r["children_json"])
-            p["created_at"] = float(r["created_at"])
-            out.append(self._normalize_loaded_node(p))
-        return out
+        with self._lock:
+            assert self._conn is not None
+            rows = self._conn.execute(
+                "SELECT visits, value_sum, children_json, payload_json, created_at FROM proof_nodes "
+                "WHERE sequent_id = ? ORDER BY created_at ASC",
+                (sequent_id,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                p = json.loads(r["payload_json"])
+                p["visits"] = int(r["visits"])
+                p["value_sum"] = round(float(r["value_sum"]), 4)
+                p["children_ids"] = json.loads(r["children_json"])
+                p["created_at"] = float(r["created_at"])
+                out.append(self._normalize_loaded_node(p))
+            return out
 
     def upsert_proof_node(self, node: dict[str, Any]) -> dict[str, Any]:
         """Idempotent semilattice node union + parent `children_ids` set union."""
@@ -425,10 +464,13 @@ class MathWarsStore:
             if doc.exists:
                 return doc.to_dict()
         else:
-            assert self._conn is not None
-            row = self._conn.execute("SELECT payload_json FROM solvers WHERE solver_id = ?", (solver_id,)).fetchone()
-            if row:
-                return json.loads(row["payload_json"])
+            with self._lock:
+                assert self._conn is not None
+                row = self._conn.execute(
+                    "SELECT payload_json FROM solvers WHERE solver_id = ?", (solver_id,)
+                ).fetchone()
+                if row:
+                    return json.loads(row["payload_json"])
         return {
             "solver_id": solver_id,
             "display_name": f"Solver-{solver_id[:6]}",
@@ -494,12 +536,13 @@ class MathWarsStore:
             docs = [d.to_dict() for d in self._fs_col("solver_memories").where("solver_id", "==", solver_id).stream()]
             docs.sort(key=lambda x: -float(x.get("created_at", 0.0)))
         else:
-            assert self._conn is not None
-            rows = self._conn.execute(
-                "SELECT payload_json FROM solver_memories WHERE solver_id = ? ORDER BY created_at DESC LIMIT ?",
-                (solver_id, max(1, int(limit) * 3)),
-            ).fetchall()
-            docs = [json.loads(r["payload_json"]) for r in rows]
+            with self._lock:
+                assert self._conn is not None
+                rows = self._conn.execute(
+                    "SELECT payload_json FROM solver_memories WHERE solver_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (solver_id, max(1, int(limit) * 3)),
+                ).fetchall()
+                docs = [json.loads(r["payload_json"]) for r in rows]
         q = (query or "").strip().lower()
         if q:
             docs = [
@@ -534,33 +577,36 @@ class MathWarsStore:
     def _list_raw_solutions(self, sequent_id: str) -> list[dict[str, Any]]:
         if self.backend == "firestore":
             return [d.to_dict() for d in self._fs_col("solutions").where("sequent_id", "==", sequent_id).stream()]
-        assert self._conn is not None
-        rows = self._conn.execute(
-            "SELECT payload_json FROM solutions WHERE sequent_id = ? ORDER BY created_at ASC",
-            (sequent_id,),
-        ).fetchall()
-        return [json.loads(r["payload_json"]) for r in rows]
+        with self._lock:
+            assert self._conn is not None
+            rows = self._conn.execute(
+                "SELECT payload_json FROM solutions WHERE sequent_id = ? ORDER BY created_at ASC",
+                (sequent_id,),
+            ).fetchall()
+            return [json.loads(r["payload_json"]) for r in rows]
 
     def _get_solution_by_id(self, solution_id: str) -> dict[str, Any] | None:
         if self.backend == "firestore":
             doc = self._fs_col("solutions").document(solution_id).get()
             return doc.to_dict() if doc.exists else None
-        assert self._conn is not None
-        row = self._conn.execute("SELECT payload_json FROM solutions WHERE id = ?", (solution_id,)).fetchone()
-        return json.loads(row["payload_json"]) if row else None
+        with self._lock:
+            assert self._conn is not None
+            row = self._conn.execute("SELECT payload_json FROM solutions WHERE id = ?", (solution_id,)).fetchone()
+            return json.loads(row["payload_json"]) if row else None
 
     def _save_solution_doc(self, doc: dict[str, Any]) -> None:
         now = time.time()
         if self.backend == "firestore":
             self._fs_col("solutions").document(doc["id"]).set(doc)
         else:
-            assert self._conn is not None
-            self._conn.execute(
-                "INSERT INTO solutions(id, sequent_id, canonical_hash, payload_json, created_at) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
-                (doc["id"], doc["sequent_id"], doc["canonical_hash"], json.dumps(doc), now),
-            )
-            self._conn.commit()
+            with self._lock:
+                assert self._conn is not None
+                self._conn.execute(
+                    "INSERT INTO solutions(id, sequent_id, canonical_hash, payload_json, created_at) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+                    (doc["id"], doc["sequent_id"], doc["canonical_hash"], json.dumps(doc), now),
+                )
+                self._conn.commit()
 
     def record_verified_submission(
         self,
@@ -584,6 +630,7 @@ class MathWarsStore:
             _, canon_hash = canonicalize_proof(lean_body)
             vec_list = [round(float(x), 6) for x in embedding.ravel()]
 
+            self._density_sketch = self._load_density_sketch()
             self._density_sketch.insert(embedding, weight=1.0)
             self._save_density_sketch()
 
@@ -597,8 +644,9 @@ class MathWarsStore:
             profile["style_vectors"] = vecs[-12:]
             self.save_solver(profile)
 
+            all_sols = self._list_raw_solutions(sequent_id)
             existing = None
-            for sol in self._list_raw_solutions(sequent_id):
+            for sol in all_sols:
                 if sol.get("canonical_hash") == canon_hash:
                     existing = sol
                     break
@@ -610,6 +658,7 @@ class MathWarsStore:
                 existing["solver_ids"] = solvers_list
                 existing["solver_count"] = len(solvers_list)
                 self._save_solution_doc(existing)
+                self._refresh_sequent_aggregates(sequent_id, all_sols)
                 return existing
 
             sol_id = f"sol_{uuid.uuid4().hex[:12]}"
@@ -634,6 +683,7 @@ class MathWarsStore:
                 "created_at": time.time(),
             }
             self._save_solution_doc(doc)
+            self._refresh_sequent_aggregates(sequent_id, [*all_sols, doc])
             return doc
 
     def vote_solution(
@@ -788,7 +838,9 @@ class MathWarsStore:
         """Populate initial multi-style reference Solutions on a fresh store."""
         seeded = 0
         for spec in CURATED_SEQUENTS:
-            if self._list_raw_solutions(spec.id):
+            existing_sols = self._list_raw_solutions(spec.id)
+            if existing_sols:
+                self._refresh_sequent_aggregates(spec.id, existing_sols)
                 continue
             for idx, seed in enumerate(spec.seeds):
                 fitch_obj = lean_to_fitch(seed.lean_body, theorem_signature=spec.theorem_signature)

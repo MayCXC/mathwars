@@ -422,12 +422,26 @@ export function isCellOpenHole(c: SheetCell): boolean {
   return r === "?" || r === "hole" || r === "open" || r === "sorry" || t === "sorry" || t === "?";
 }
 
-/** Fitch 1952 subordinate bar visibility: prior row `i < targetIdx` is visible iff `min_{i..targetIdx} depth >= depth[i]`. */
+/** Fitch 1952 subordinate bar visibility: prior row `i < targetIdx` is visible iff `min_{i..targetIdx} depth >= depth[i]` and no new sibling bar opened at `1 <= d <= depth[i]`. */
 export function isFitchVisible(cells: SheetCell[], fromIdx: number, atIdx: number): boolean {
   if (fromIdx >= atIdx) return false;
   const reqDepth = cells[fromIdx].depth;
   for (let k = fromIdx; k <= atIdx; k++) {
     if (cells[k].depth < reqDepth) return false;
+  }
+  if (reqDepth === 0) return true;
+  for (let m = fromIdx + 1; m <= atIdx; m++) {
+    const dm = cells[m].depth;
+    if (dm >= 1 && dm <= reqDepth && cells[m].role === "hypothesis") {
+      let sawBody = false;
+      for (let b = fromIdx; b < m; b++) {
+        if (cells[b].depth >= dm && cells[b].role !== "domain" && cells[b].role !== "hypothesis") {
+          sawBody = true;
+          break;
+        }
+      }
+      if (sawBody) return false;
+    }
   }
   return true;
 }
@@ -527,13 +541,13 @@ export function makeSyntheticCell(partial: {
         : refutedBit
           ? "refuted"
           : "indeterminate";
-  return {
+  const built: SheetCell = {
     id: partial.id,
     depth: partial.depth,
     role: partial.role,
     label: partial.label ?? "",
     formula,
-    math_json: partial.mathJson,
+    math_json: stripIntrinsicIds(partial.mathJson),
     latex: "",
     rule: partial.rule,
     refs: partial.refs ?? [],
@@ -561,6 +575,7 @@ export function makeSyntheticCell(partial: {
     reflection_note: "",
     emergeFromId: partial.emergeFromId,
   };
+  return stampCellIntrinsicIds(built);
 }
 
 // --- 1. Root Connective Actions (`→I`, `¬I`, `∧I` on Open Holes; `∧E`, `∀E` at Witness on Hypotheses) ---
@@ -673,6 +688,140 @@ export function computeRootConnectiveAction(
         nextCells: [...cells.slice(0, cellIdx), g1, g2, joinGoal, ...cells.slice(cellIdx + 1)],
       };
     }
+    if (head === "Or" && u.length === 3) {
+      const leftLabel = nextStepLabel(cells);
+      const leftGoal = makeSyntheticCell({
+        id: deterministicCellId("g", cells, `${cell.id}_orl`),
+        depth: cell.depth,
+        role: "claim",
+        label: leftLabel,
+        mathJson: u[1],
+        rule: "?",
+        tactic: "sorry",
+        emergeFromId: `row-${cell.id}`,
+      });
+      const closedOr: SheetCell = {
+        ...cell,
+        rule: "∨I1",
+        refs: [leftLabel],
+        tactic: `exact Or.inl ${leftLabel}`,
+      };
+      return {
+        title: "∨I1 (prove left disjunct)",
+        nextCells: [...cells.slice(0, cellIdx), leftGoal, closedOr, ...cells.slice(cellIdx + 1)],
+      };
+    }
+  }
+
+  // Disjunction elimination `h : A ∨ B` (`∨E` -> two sibling Fitch case bars `| hl : A ... ⊢ G` and `| hr : B ... ⊢ G`)
+  if (
+    !isCellOpenHole(cell) &&
+    cell.role !== "domain" &&
+    Array.isArray(u) &&
+    unwrapMathJson(u[0]) === "Or" &&
+    u.length === 3
+  ) {
+    const goalIdx = cells.findIndex(
+      (c, gi) => gi > cellIdx && isCellOpenHole(c) && c.depth === cell.depth,
+    );
+    if (goalIdx >= 0) {
+      const gCell = cells[goalIdx];
+      const ref = cell.label || cell.id;
+      const subDepth = gCell.depth + 1;
+      const hlLabel = nextStepLabel(cells, "l");
+      const hrLabel = nextStepLabel(cells, "r");
+      const case1Hyp = makeSyntheticCell({
+        id: deterministicCellId("h", cells, `${cell.id}_cl`),
+        depth: subDepth,
+        role: "hypothesis",
+        label: hlLabel,
+        mathJson: u[1],
+        rule: "CaseLeft",
+        refs: [ref],
+        plotted: true,
+        lattice: "proved",
+        emergeFromId: `row-${cell.id}`,
+      });
+      const case1Goal = makeSyntheticCell({
+        id: deterministicCellId("g", cells, `${gCell.id}_cl`),
+        depth: subDepth,
+        role: "goal",
+        mathJson: gCell.math_json,
+        formula: gCell.formula,
+        rule: "?",
+        tactic: "sorry",
+        emergeFromId: `row-${gCell.id}`,
+      });
+      const case2Hyp = makeSyntheticCell({
+        id: deterministicCellId("h", cells, `${cell.id}_cr`),
+        depth: subDepth,
+        role: "hypothesis",
+        label: hrLabel,
+        mathJson: u[2],
+        rule: "CaseRight",
+        refs: [ref],
+        plotted: true,
+        lattice: "proved",
+        emergeFromId: `row-${cell.id}`,
+      });
+      const case2Goal = makeSyntheticCell({
+        id: deterministicCellId("g", cells, `${gCell.id}_cr`),
+        depth: subDepth,
+        role: "goal",
+        mathJson: gCell.math_json,
+        formula: gCell.formula,
+        rule: "?",
+        tactic: "sorry",
+        emergeFromId: `row-${gCell.id}`,
+      });
+      return {
+        title: "∨E (split disjunction into 2 case bars)",
+        nextCells: [
+          ...cells.slice(0, goalIdx),
+          case1Hyp,
+          case1Goal,
+          case2Hyp,
+          case2Goal,
+          ...cells.slice(goalIdx + 1),
+        ],
+      };
+    }
+  }
+
+  // Existential elimination `h : ∃ k, P(k)` (`∃E` -> introduce witness `k` and `hk : P(k)`)
+  if (
+    !isCellOpenHole(cell) &&
+    cell.role !== "domain" &&
+    Array.isArray(u) &&
+    unwrapMathJson(u[0]) === "Exists" &&
+    u.length === 3
+  ) {
+    const binderU = unwrapMathJson(u[1]);
+    let wVar = "k";
+    if (typeof binderU === "string") {
+      wVar = binderU;
+    } else if (Array.isArray(binderU) && unwrapMathJson(binderU[0]) === "Element" && binderU.length === 3) {
+      wVar = String(unwrapMathJson(binderU[1]));
+    }
+    const ref = cell.label || cell.id;
+    const hkLabel = `h${wVar}`;
+    const witCell = makeSyntheticCell({
+      id: deterministicCellId("c", cells, `ex_${cell.id}`),
+      depth: cell.depth,
+      role: "claim",
+      label: hkLabel,
+      mathJson: u[2],
+      rule: "∃E",
+      refs: [ref],
+      tactic: `rcases ${ref} with ⟨${wVar}, ${hkLabel}⟩`,
+      plotted: true,
+      lattice: "proved",
+      emergeFromId: `row-${cell.id}`,
+    });
+    return {
+      title: `∃E (open witness ${wVar})`,
+      nextCells: [...cells.slice(0, cellIdx + 1), witCell, ...cells.slice(cellIdx + 1)],
+    };
   }
 
   // Hypothesis conjunction elimination `h : A ∧ B` -> extract `A` and `B`
@@ -743,6 +892,10 @@ export function computeRootConnectiveAction(
       const bindings = new Map<string, MathJson>();
       vars.forEach((v, idx) => bindings.set(v.name, vals[idx]));
       const instMj = substitutePattern(u[2], bindings);
+      let instFormula = mathJsonToFormula(instMj);
+      if (vars.some((v) => v.sort === "Integers") && !/[a-zA-Z_]/.test(instFormula)) {
+        instFormula = instFormula.replace(/(-?\d+)/, "($1 : Int)");
+      }
       const ref = cell.label || cell.id;
       const argsLean = vals.map((n) => (n < 0 ? `(${n})` : `${n}`)).join(" ");
       const instCell = makeSyntheticCell({
@@ -751,6 +904,7 @@ export function computeRootConnectiveAction(
         role: "claim",
         label: nextStepLabel(cells),
         mathJson: instMj,
+        formula: instFormula,
         rule: "∀E",
         refs: [ref],
         tactic: `exact ${ref} ${argsLean}`,
@@ -764,6 +918,80 @@ export function computeRootConnectiveAction(
   }
 
   return null;
+}
+
+/** Open Base (`n = 0`) and Inductive Step (`k`, `ih : P(k) ⊢ P(k + 1)`) Fitch subordinate bars on `[n ∈ ℕ]`. */
+export function computeInductionAction(
+  cells: SheetCell[],
+  natVar: string,
+): { title: string; nextCells: SheetCell[] } | null {
+  const goalIdx = cells.findIndex((c) => isCellOpenHole(c));
+  if (goalIdx < 0) return null;
+  const gCell = cells[goalIdx];
+  const subDepth = gCell.depth + 1;
+  const stepVar = natVar === "k" ? "m" : "k";
+
+  const baseMj = substitutePattern(gCell.math_json, new Map<string, MathJson>([[natVar, 0]]));
+  const ihMj = substitutePattern(gCell.math_json, new Map<string, MathJson>([[natVar, stepVar]]));
+  const stepGoalMj = substitutePattern(
+    gCell.math_json,
+    new Map<string, MathJson>([[natVar, ["Add", stepVar, 1]]]),
+  );
+
+  const baseHyp = makeSyntheticCell({
+    id: deterministicCellId("h", cells, `${gCell.id}_ind0`),
+    depth: subDepth,
+    role: "hypothesis",
+    label: "base",
+    mathJson: ["Equal", natVar, 0],
+    rule: "IndBase",
+    refs: [natVar],
+    plotted: false,
+    lattice: "proved",
+    emergeFromId: `row-${gCell.id}`,
+  });
+  const baseGoal = makeSyntheticCell({
+    id: deterministicCellId("g", cells, `${gCell.id}_g0`),
+    depth: subDepth,
+    role: "goal",
+    mathJson: baseMj,
+    rule: "?",
+    tactic: "sorry",
+    emergeFromId: `row-${gCell.id}`,
+  });
+  const stepHyp = makeSyntheticCell({
+    id: deterministicCellId("h", cells, `${gCell.id}_inds`),
+    depth: subDepth,
+    role: "hypothesis",
+    label: "ih",
+    mathJson: ihMj,
+    rule: "IndStep",
+    refs: [stepVar],
+    plotted: true,
+    lattice: "proved",
+    emergeFromId: `row-${gCell.id}`,
+  });
+  const stepGoal = makeSyntheticCell({
+    id: deterministicCellId("g", cells, `${gCell.id}_gs`),
+    depth: subDepth,
+    role: "goal",
+    mathJson: stepGoalMj,
+    rule: "?",
+    tactic: "sorry",
+    emergeFromId: `row-${gCell.id}`,
+  });
+
+  return {
+    title: `Induct on ${natVar}`,
+    nextCells: [
+      ...cells.slice(0, goalIdx),
+      baseHyp,
+      baseGoal,
+      stepHyp,
+      stepGoal,
+      ...cells.slice(goalIdx + 1),
+    ],
+  };
 }
 
 // --- 2. Repositional Algebraic Tracks (D2.pdf §6.3), Subformula Linking, & Multi-Layer Row Reorder/Indent (outline.tsx) ---
@@ -816,10 +1044,10 @@ function unifyPattern(
 export function substitutePattern(pattern: MathJson, bindings: Map<string, MathJson>): MathJson {
   const p = unwrapMathJson(pattern);
   if (typeof p === "string" && bindings.has(p)) {
-    return bindings.get(p)!;
+    return stripIntrinsicIds(bindings.get(p)!);
   }
   if (Array.isArray(p)) {
-    return [p[0], ...p.slice(1).map((c) => substitutePattern(c, bindings))];
+    return [unwrapMathJson(p[0]), ...p.slice(1).map((c) => substitutePattern(c, bindings))];
   }
   return p;
 }
@@ -879,15 +1107,10 @@ export function computeDragMovesForSubformula(
           math_json: previewMj,
           formula: mathJsonToFormula(cleanMj),
         };
-        const cleanCell: SheetCell = {
-          ...srcCell,
-          math_json: cleanMj,
-          formula: mathJsonToFormula(cleanMj),
-        };
         moves.push({
           mode: "repositional",
           previewCells: cells.map((c, i) => (i === sourceOcc.cellIdx ? previewCell : c)),
-          nextCells: cells.map((c, i) => (i === sourceOcc.cellIdx ? cleanCell : c)),
+          nextCells: cells.map((c, i) => (i === sourceOcc.cellIdx ? previewCell : c)),
           description: "Commute algebraic terms",
         });
       }
@@ -901,7 +1124,7 @@ export function computeDragMovesForSubformula(
       String(unwrapMathJson(srcRootU[0])),
     ) &&
     srcRootU.length === 3 &&
-    (sourceOcc.path.length === 1 || sourceOcc.path.length === 2)
+    sourceOcc.path.length >= 1
   ) {
     const rootId = getExplicitMathJsonId(srcCell.math_json);
     const relHead = String(unwrapMathJson(srcRootU[0]));
@@ -916,24 +1139,26 @@ export function computeDragMovesForSubformula(
     let movedRaw: MathJson | null = null;
     let newSameSidePreview: MathJson = freshWrap(0, "zero");
 
-    if (sourceOcc.path.length === 1 && unwrapMathJson(sideNode) !== 0) {
-      movedRaw = sideRaw;
-      newSameSidePreview = freshWrap(0, "zero");
-    } else if (
-      sourceOcc.path.length === 2 &&
+    if (
+      sourceOcc.path.length >= 2 &&
       Array.isArray(sideNode) &&
       unwrapMathJson(sideNode[0]) === "Add" &&
       sideNode.length >= 3
     ) {
       const termIdx = sourceOcc.path[1];
-      movedRaw = sideNode[termIdx];
-      const rem = sideNode.filter((_, idx) => idx !== 0 && idx !== termIdx);
-      newSameSidePreview =
-        rem.length === 1
-          ? rem[0]
-          : sideId
-            ? withMathJsonId(["Add", ...rem], sideId)
-            : freshWrap(["Add", ...rem], "sum");
+      if (termIdx >= 1 && termIdx < sideNode.length) {
+        movedRaw = sideNode[termIdx];
+        const rem = sideNode.filter((_, idx) => idx !== 0 && idx !== termIdx);
+        newSameSidePreview =
+          rem.length === 1
+            ? rem[0]
+            : sideId
+              ? withMathJsonId(["Add", ...rem], sideId)
+              : freshWrap(["Add", ...rem], "sum");
+      }
+    } else if (unwrapMathJson(sideNode) !== 0) {
+      movedRaw = sideRaw;
+      newSameSidePreview = freshWrap(0, "zero");
     }
 
     if (movedRaw !== null) {
@@ -979,9 +1204,9 @@ export function computeDragMovesForSubformula(
         });
         const closedOrig: SheetCell = {
           ...srcCell,
-          rule: "Omega",
+          rule: "Grind",
           refs: [subGoal.label],
-          tactic: "omega",
+          tactic: "first | omega | grind",
         };
         moves.push({
           mode: "repositional",
@@ -1001,9 +1226,9 @@ export function computeDragMovesForSubformula(
           role: "claim",
           label: nextStepLabel(cells),
           mathJson: cleanRel,
-          rule: "Omega",
+          rule: "Grind",
           refs: [srcRef],
-          tactic: "omega",
+          tactic: "first | omega | grind",
           emergeFromId: `row-${srcCell.id}`,
         });
         moves.push({
@@ -1209,9 +1434,9 @@ export function computeDragMovesForSubformula(
           });
           const closedGoal: SheetCell = {
             ...dstCell,
-            rule: "Omega",
+            rule: "Grind",
             refs: [srcRef, stepCell.label],
-            tactic: "omega",
+            tactic: "first | omega | grind",
           };
           moves.push({
             mode: "target",
@@ -1232,9 +1457,9 @@ export function computeDragMovesForSubformula(
             role: "claim",
             label: nextStepLabel(cells),
             mathJson: rewrittenMj,
-            rule: "Omega",
+            rule: "Grind",
             refs: [dstCell.label || `${dst.cellIdx + 1}`, srcRef],
-            tactic: "omega",
+            tactic: "first | omega | grind",
             emergeFromId: `row-${dstCell.id}`,
           });
           const insertAt = Math.max(sourceOcc.cellIdx, dst.cellIdx) + 1;
@@ -1247,7 +1472,30 @@ export function computeDragMovesForSubformula(
         }
       }
 
-      // 6. Linear Arithmetic Discharge: drag established numeric inequality/identity onto open numeric inequality goal
+      // 5b. Disjunction Introduction (`∨I1` / `∨I2`): drag `hp : A` onto `⊢ A ∨ B` or `⊢ B ∨ A`
+      if (
+        isCellOpenHole(dstCell) &&
+        Array.isArray(dstRootU) &&
+        unwrapMathJson(dstRootU[0]) === "Or" &&
+        dstRootU.length === 3 &&
+        (mathJsonEquals(srcRootU, dstRootU[1]) || mathJsonEquals(srcRootU, dstRootU[2]))
+      ) {
+        const isLeft = mathJsonEquals(srcRootU, dstRootU[1]);
+        const closedOrGoal: SheetCell = {
+          ...dstCell,
+          rule: isLeft ? "∨I1" : "∨I2",
+          refs: [srcRef],
+          tactic: `exact ${isLeft ? "Or.inl" : "Or.inr"} ${srcRef}`,
+        };
+        moves.push({
+          mode: "target",
+          targetNodeId: dst.nodeId,
+          nextCells: cells.map((c, i) => (i === dst.cellIdx ? closedOrGoal : c)),
+          description: `${isLeft ? "∨I1" : "∨I2"} (${srcRef})`,
+        });
+      }
+
+      // 6. Arithmetic / Ring Discharge: drag established numeric inequality/identity onto open numeric goal
       if (
         isCellOpenHole(dstCell) &&
         dst.path.length === 0 &&
@@ -1263,9 +1511,9 @@ export function computeDragMovesForSubformula(
       ) {
         const closedGoal: SheetCell = {
           ...dstCell,
-          rule: "Omega",
+          rule: "Grind",
           refs: [srcRef],
-          tactic: "omega",
+          tactic: "first | omega | grind",
         };
         moves.push({
           mode: "target",
@@ -1339,11 +1587,12 @@ export function computeDragMovesForSubformula(
           mathJsonEquals(srcRootU, dstRootU[2])
         ) {
           const hypRef = barHyps[0].label || `${barStart + 1}`;
+          const subIdent = `sub_s_${barHyps[0].id}`;
           const closedImp: SheetCell = {
             ...dstCell,
             rule: "→I",
             refs: [hypRef, srcRef],
-            tactic: `intro ${hypRef}; exact ${srcRef}`,
+            tactic: `exact ${subIdent}`,
           };
           moves.push({
             mode: "target",
@@ -1361,6 +1610,7 @@ export function computeDragMovesForSubformula(
           mathJsonEquals(unwrapMathJson(barHyps[0].math_json), dstRootU)
         ) {
           const hypRef = barHyps[0].label || `${barStart + 1}`;
+          const subIdent = `sub_s_${barHyps[0].id}`;
           const dstRef = dstCell.label || `${dst.cellIdx + 1}`;
           const insertAt = dst.cellIdx + 1;
           const newId = deterministicCellId("c", cells, `submp_${srcCell.id}_${dstCell.id}`);
@@ -1372,7 +1622,7 @@ export function computeDragMovesForSubformula(
             mathJson: srcCell.math_json,
             rule: "→E",
             refs: [hypRef, srcRef, dstRef],
-            tactic: "assumption",
+            tactic: `exact ${subIdent} ${dstRef}`,
             emergeFromId: `row-${srcCell.id}`,
           });
           moves.push({
@@ -1402,9 +1652,9 @@ export function computeDragMovesForSubformula(
               role: "claim",
               label: nextStepLabel(cells),
               mathJson: rewrittenMj,
-              rule: "Omega",
+              rule: "Grind",
               refs: [dstCell.label || `${dst.cellIdx + 1}`, srcRef],
-              tactic: "omega",
+              tactic: "first | omega | grind",
               emergeFromId: `row-${srcCell.id}`,
             });
             moves.push({

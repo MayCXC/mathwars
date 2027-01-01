@@ -172,6 +172,8 @@ export interface SequentSummary {
   signature_math_json: MathJson;
   challenge_sha256: string;
   repl_expression: string;
+  solve_count?: number;
+  solution_count?: number;
   solved: boolean;
 }
 

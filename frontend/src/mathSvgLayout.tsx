@@ -385,7 +385,8 @@ export function layoutMathBox(
 
   if ((head === "ForAll" || head === "Exists") && args.length === 2) {
     const qGlyph = head === "ForAll" ? "∀" : "∃";
-    const clickableRoot = path.length === 0 && head === "ForAll" && !!ctx.rootConnectiveAction;
+    const clickableRoot =
+      path.length === 0 && (head === "ForAll" || head === "Exists") && !!ctx.rootConnectiveAction;
     const qm = measureGlyph(qGlyph, fs, false);
     const binder = layoutMathBox(args[0], [...path, 1], ctx, 0);
     const cm = measureGlyph(", ", fs, false);

@@ -24,6 +24,7 @@ from .fitch import (
     FitchLine,
     FitchScope,
     fitch_to_lean,
+    iter_lean_binders,
     lean_to_fitch,
 )
 from .mathjson import (
@@ -426,9 +427,9 @@ def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
         "ℝ": ("RealNumbers", -4, 4, 17),
         "Prop": ("Booleans", 0, 1, 2),
     }
-    for m in _SIG_BINDER_RE.finditer(binders_str):
-        names = [n.strip() for n in m.group(1).split() if n.strip()]
-        typ = m.group(2).strip()
+    for names_raw, typ in iter_lean_binders(binders_str):
+        names = [n.strip() for n in names_raw.split() if n.strip()]
+        typ = typ.strip()
         if typ in sort_map:
             sort_name, lo, hi, n_items = sort_map[typ]
             for nm in names:
@@ -593,6 +594,29 @@ def _lean_formula_for_cell(c: Cell) -> str:
     return raw
 
 
+def _is_fitch_bar_open(cells: list[Cell], i: int, j: int) -> bool:
+    """True iff row `i <= j` belongs to an active enclosing Fitch bar at row `j`.
+
+    Enforces both depth non-drop (`min_{k in [i..j]} depth[k] >= depth[i]`) and sibling-bar
+    separation (a `hypothesis` row at `1 <= d <= depth[i]` after a body row at `depth >= d`
+    opens a fresh sibling bar, closing the preceding bar at `d`).
+    """
+    if i > j:
+        return False
+    d_i = cells[i].depth
+    for k in range(i, j + 1):
+        if cells[k].depth < d_i:
+            return False
+    if d_i == 0:
+        return True
+    for m in range(i + 1, j + 1):
+        d_m = cells[m].depth
+        if 1 <= d_m <= d_i and cells[m].role == "hypothesis":
+            if any(cells[b].depth >= d_m and cells[b].role not in ("domain", "hypothesis") for b in range(i, m)):
+                return False
+    return True
+
+
 def sheet_to_fitch_scope(sheet: Sheet) -> FitchScope:
     """Project a flat `Sheet` back into a nested `FitchScope` tree for Lean 4 compilation."""
     premises: list[FitchLine] = []
@@ -622,11 +646,34 @@ def sheet_to_fitch_scope(sheet: Sheet) -> FitchScope:
         target_depth = max(0, c.depth)
         while len(stack) - 1 > target_depth:
             stack.pop()
+        # Sibling subordinate bar at the same depth (e.g. Case 2 of `∨E`, or `IndStep` after `IndBase`):
+        if c.role == "hypothesis" and target_depth >= 1 and len(stack) - 1 == target_depth and len(stack[-1].items) > 0:
+            stack.pop()
         while len(stack) - 1 < target_depth:
+            r_low = (c.rule or "").strip().lower()
+            if r_low == "bycontra":
+                skind = "by_contra"
+                split_e = ""
+            elif r_low == "indbase":
+                skind = "induction_zero"
+                split_e = c.refs[0] if c.refs else "n"
+            elif r_low == "indstep":
+                skind = "induction_succ"
+                split_e = c.refs[0] if c.refs else "k"
+            elif r_low == "caseleft":
+                skind = "case"
+                split_e = f"rcases:{c.refs[0]}" if c.refs else "rcases:h"
+            elif r_low == "caseright":
+                skind = "case"
+                split_e = ""
+            else:
+                skind = "subproof"
+                split_e = ""
             sub = FitchScope(
                 id=f"s_{c.id}",
-                kind="by_contra" if c.rule.lower() == "bycontra" else "subproof",
+                kind=skind,
                 title="Subordinate Proof",
+                split_expr=split_e,
                 assumptions=[],
                 items=[],
             )
@@ -635,6 +682,13 @@ def sheet_to_fitch_scope(sheet: Sheet) -> FitchScope:
 
         cur = stack[-1]
         if c.role == "hypothesis" and len(cur.items) == 0:
+            if cur.kind == "induction_zero":
+                continue
+            if cur.kind == "induction_succ":
+                k_var = c.refs[0] if c.refs else "k"
+                cur.assumptions.append(
+                    FitchLine(id=f"{c.id}_k", label=k_var, formula=k_var, rule="Assume", kind="assumption")
+                )
             cur.assumptions.append(
                 FitchLine(
                     id=c.id,
@@ -850,8 +904,7 @@ def pass_scope_visibility(sheet: Sheet) -> None:
                 if r.isdigit():
                     cell.scope_error = f"Citation [{r}] does not precede row {idx + 1}."
                 continue
-            min_depth = min(sheet.cells[k].depth for k in range(target_idx, idx + 1))
-            if min_depth < sheet.cells[target_idx].depth:
+            if not _is_fitch_bar_open(sheet.cells, target_idx, idx):
                 cell.scope_error = (
                     f"Discharged subordinate proof: [{r}] at depth {sheet.cells[target_idx].depth} "
                     f"is closed at row {idx + 1}."
@@ -869,12 +922,7 @@ def pass_scope_visibility(sheet: Sheet) -> None:
 
 def _active_enclosing_cells(cells: list[Cell], upto_idx: int) -> list[Cell]:
     """Return all prior cells whose Fitch subordinate bar is still open at `upto_idx`."""
-    active: list[Cell] = []
-    for i in range(upto_idx):
-        min_d = min(cells[k].depth for k in range(i, upto_idx + 1))
-        if min_d >= cells[i].depth:
-            active.append(cells[i])
-    return active
+    return [cells[i] for i in range(upto_idx) if _is_fitch_bar_open(cells, i, upto_idx)]
 
 
 def _unwrap_quantified_probe(mj: MathJson) -> tuple[MathJson, dict[str, list[Fraction | bool]], bool]:
@@ -1528,7 +1576,7 @@ def reduce_sheet(sheet: Sheet, raw_op: list[Any] | str) -> Sheet:
                 inv_formula = mathjson_to_lean(inv_mj)
                 witness_note = f"Counterexample at {c.counterexample}; negated constructively."
                 c.formula = inv_formula
-                c.tactic = "omega"
+                c.tactic = "first | omega | grind"
                 c.reflection_note = witness_note
                 next_sheet.reflection_log = witness_note
                 c.refresh_projections()
