@@ -9,11 +9,12 @@ import {
   getSolutions,
   listSequents,
   stepDag,
+  subscribeSequentDag,
   voteSolution,
 } from "./api";
 import { DomainFigure, type WitnessPointState } from "./DomainFigure";
-import { FitchStage } from "./FitchStage";
-import { isCellOpenHole } from "./mathEngine";
+import { FitchStage, type InlineRowEditTarget } from "./FitchStage";
+import { computeRuleApplications, isCellOpenHole } from "./mathEngine";
 import type {
   ProofNode,
   SequentDetail,
@@ -67,16 +68,11 @@ function theoremSignatureToLatex(sig: string): string {
     .replace(/\*/g, "\\cdot ");
 }
 
-interface InlineDraft {
-  mode: "edit" | "append";
-  cellId?: string;
-  depth: number;
-  text: string;
-}
-
-function parseInlineLineInput(raw: string, defaultDepth: number): Partial<SheetCell> & { rawLean?: string } {
+function parseInlineLineInput(
+  raw: string,
+  defaultDepth: number,
+): Partial<SheetCell> & { rawLean?: string } {
   const trimmed = raw.trim();
-  // Raw Lean multi-line or induction/rcases tactic block
   if (
     trimmed.startsWith("induction ") ||
     trimmed.startsWith("rcases ") ||
@@ -86,7 +82,6 @@ function parseInlineLineInput(raw: string, defaultDepth: number): Partial<SheetC
   ) {
     return { rawLean: trimmed };
   }
-  // `assume h : P` -> subordinate hypothesis
   const mAssume = trimmed.match(/^(?:assume|hyp)\s+(?:([A-Za-z_][A-Za-z0-9_']*)\s*:\s*)?(.+)$/i);
   if (mAssume) {
     return {
@@ -97,7 +92,6 @@ function parseInlineLineInput(raw: string, defaultDepth: number): Partial<SheetC
       rule: "Hypothesis",
     };
   }
-  // Optional `[Rule ref1, ref2]` suffix
   let body = trimmed;
   let rule = "Have";
   let refs: string[] = [];
@@ -124,7 +118,6 @@ function parseInlineLineInput(raw: string, defaultDepth: number): Partial<SheetC
     }
   }
 
-  // Optional `label : formula` or `label := expr`
   const mLet = body.match(/^([A-Za-z_][A-Za-z0-9_']*)\s*:=\s*(.+)$/);
   if (mLet) {
     return {
@@ -160,8 +153,10 @@ function parseInlineLineInput(raw: string, defaultDepth: number): Partial<SheetC
 }
 
 export function App() {
-  const [darkMode, setDarkMode] = useState<boolean>(() =>
-    typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches,
+  const [darkMode, setDarkMode] = useState<boolean>(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-color-scheme: dark)").matches,
   );
   const [sequents, setSequents] = useState<SequentSummary[]>([]);
   const [activeSequent, setActiveSequent] = useState<SequentDetail | null>(null);
@@ -171,7 +166,7 @@ export function App() {
   const [solutionAxis, setSolutionAxis] = useState<"balanced" | "clear" | "clever">("balanced");
   const [witness, setWitness] = useState<WitnessPointState>({ x: 1, y: 1 });
   const [optimisticCells, setOptimisticCells] = useState<SheetCell[] | null>(null);
-  const [inlineDraft, setInlineDraft] = useState<InlineDraft | null>(null);
+  const [editingTarget, setEditingTarget] = useState<InlineRowEditTarget | null>(null);
   const [searchingHole, setSearchingHole] = useState<boolean>(false);
   const [composingSequent, setComposingSequent] = useState<boolean>(false);
   const [newTopicPrompt, setNewTopicPrompt] = useState<string>("");
@@ -197,7 +192,7 @@ export function App() {
   const selectSequent = useCallback(
     async (sequentId: string) => {
       setErrorNotice("");
-      setInlineDraft(null);
+      setEditingTarget(null);
       const [detail, dag] = await Promise.all([
         getSequent(sequentId),
         getSequentDag(sequentId),
@@ -206,7 +201,7 @@ export function App() {
       setDagNodes(dag.nodes);
       setActiveStateId(dag.root_state_id);
       setOptimisticCells(null);
-      setWitness({ x: 1, y: 1 });
+      setWitness(sequentId === "disprove_euler_poly" ? { x: 40, y: 0 } : { x: 1, y: 1 });
       if (detail.solved) {
         await loadSolutionsIfUnlocked(sequentId);
       } else {
@@ -228,6 +223,13 @@ export function App() {
         setErrorNotice(err instanceof Error ? err.message : String(err));
       });
   }, [selectSequent]);
+
+  useEffect(() => {
+    if (!activeSequent) return;
+    return subscribeSequentDag(activeSequent.id, (payload) => {
+      setDagNodes((prev) => (payload.nodes.length >= prev.length ? payload.nodes : prev));
+    });
+  }, [activeSequent]);
 
   const nodeById = useMemo(() => {
     const m = new Map<string, ProofNode>();
@@ -258,7 +260,7 @@ export function App() {
   }, [activeStateId, nodeById, dagNodes, activeSequent]);
 
   const dispatchDagOp = useCallback(
-    async (op: unknown) => {
+    async (op: unknown, verifyKernel = true) => {
       if (!activeSequent || !activeNode) return;
       setErrorNotice("");
       try {
@@ -266,7 +268,7 @@ export function App() {
           sequentId: activeSequent.id,
           parentStateId: activeNode.state_id,
           op,
-          verifyKernel: true,
+          verifyKernel,
         });
         setDagNodes(res.nodes);
         setActiveStateId(res.node.state_id);
@@ -289,12 +291,22 @@ export function App() {
   const handleCommitCells = useCallback(
     (nextCells: SheetCell[]) => {
       setOptimisticCells(nextCells);
-      const nonHeader = nextCells.filter(
-        (c) => !(c.depth === 0 && (c.role === "domain" || c.role === "hypothesis")),
-      );
-      void dispatchDagOp(["@sheet", nonHeader]);
+      const cleanPayload = nextCells.map(({ emergeFromId: _e, ...rest }) => rest);
+      void dispatchDagOp(["@sheet", cleanPayload]);
     },
     [dispatchDagOp],
+  );
+
+  const handleTogglePlot = useCallback(
+    (cellIds: string[], nextVal: boolean) => {
+      if (!activeNode) return;
+      const idSet = new Set(cellIds);
+      setOptimisticCells(
+        activeNode.sheet.cells.map((c) => (idSet.has(c.id) ? { ...c, plotted: nextVal } : c)),
+      );
+      void dispatchDagOp(["@plot", cellIds, nextVal], false);
+    },
+    [activeNode, dispatchDagOp],
   );
 
   const handleSearchHole = useCallback(
@@ -323,74 +335,71 @@ export function App() {
     [activeSequent, activeNode, searchingHole],
   );
 
-  const submitInlineDraft = useCallback(() => {
-    if (!inlineDraft || !activeNode) return;
-    const raw = inlineDraft.text.trim();
-    if (!raw) {
-      setInlineDraft(null);
-      return;
-    }
-    const parsed = parseInlineLineInput(raw, inlineDraft.depth);
-    setInlineDraft(null);
+  const handleCommitEditRow = useCallback(
+    (target: InlineRowEditTarget, rawText: string, finalDepth: number) => {
+      if (!activeNode) return;
+      const trimmed = rawText.trim();
+      setEditingTarget(null);
+      if (!trimmed) return;
 
-    if (parsed.rawLean) {
-      void dispatchDagOp(["@lean", parsed.rawLean]);
-      return;
-    }
+      const parsed = parseInlineLineInput(trimmed, finalDepth);
+      if (parsed.rawLean) {
+        void dispatchDagOp(["@lean", parsed.rawLean]);
+        return;
+      }
 
-    if (inlineDraft.mode === "edit" && inlineDraft.cellId) {
-      void dispatchDagOp([
-        "@edit",
-        inlineDraft.cellId,
-        {
-          depth: parsed.depth,
-          role: parsed.role,
-          label: parsed.label,
-          formula: parsed.formula,
-          rule: parsed.rule,
-          refs: parsed.refs,
-          tactic: parsed.tactic,
-        },
-      ]);
-      return;
-    }
+      if (target.mode === "edit" && target.cellId) {
+        void dispatchDagOp([
+          "@edit",
+          target.cellId,
+          {
+            depth: parsed.depth,
+            role: parsed.role,
+            label: parsed.label,
+            formula: parsed.formula,
+            rule: parsed.rule,
+            refs: parsed.refs,
+            tactic: parsed.tactic,
+          },
+        ]);
+        return;
+      }
 
-    // Insert before the trailing open goal hole if one exists
-    const curCells = activeNode.sheet.cells;
-    const openGoal = curCells.find((c) => isCellOpenHole(c));
-    if (openGoal && parsed.formula === openGoal.formula && parsed.rule && parsed.rule !== "?") {
-      void dispatchDagOp([
-        "@edit",
-        openGoal.id,
-        {
-          rule: parsed.rule,
-          refs: parsed.refs ?? [],
-          tactic: parsed.tactic ?? "",
-        },
-      ]);
-      return;
-    }
+      const curCells = activeNode.sheet.cells;
+      const openGoal = curCells.find((c) => isCellOpenHole(c));
+      if (openGoal && parsed.formula === openGoal.formula && parsed.rule && parsed.rule !== "?") {
+        void dispatchDagOp([
+          "@edit",
+          openGoal.id,
+          {
+            rule: parsed.rule,
+            refs: parsed.refs ?? [],
+            tactic: parsed.tactic ?? "",
+          },
+        ]);
+        return;
+      }
 
-    const newCell: Partial<SheetCell> = {
-      id: `c${curCells.length + 1}`,
-      depth: parsed.depth ?? 0,
-      role: parsed.role ?? "claim",
-      label: parsed.label || `h${curCells.length}`,
-      formula: parsed.formula ?? "",
-      rule: parsed.rule ?? "Have",
-      refs: parsed.refs ?? [],
-      tactic: parsed.tactic ?? "",
-    };
-    const nonHeader = curCells.filter(
-      (c) => !(c.depth === 0 && (c.role === "domain" || c.role === "hypothesis")),
-    );
-    const goalIdx = nonHeader.findIndex((c) => isCellOpenHole(c));
-    const updated =
-      goalIdx >= 0
-        ? [...nonHeader.slice(0, goalIdx), newCell, ...nonHeader.slice(goalIdx)]
-        : [...nonHeader, newCell];
-    void dispatchDagOp(["@sheet", updated]);
-  }, [inlineDraft, activeNode, dispatchDagOp]);
+      const newCell: Partial<SheetCell> = {
+        id: `c${curCells.length + 1}`,
+        depth: parsed.depth ?? finalDepth,
+        role: parsed.role ?? "claim",
+        label: parsed.label || `h${curCells.length}`,
+        formula: parsed.formula ?? "",
+        rule: parsed.rule ?? "Have",
+        refs: parsed.refs ?? [],
+        tactic: parsed.tactic ?? "",
+        plotted: true,
+      };
+      const goalIdx = curCells.findIndex((c) => isCellOpenHole(c));
+      const updated =
+        goalIdx >= 0
+          ? [...curCells.slice(0, goalIdx), newCell, ...curCells.slice(goalIdx)]
+          : [...curCells, newCell];
+      void dispatchDagOp(["@sheet", updated]);
+    },
+    [activeNode, dispatchDagOp],
+  );
 
   const theoriesMap = useMemo(() => {
     const m = new Map<string, SequentSummary[]>();
@@ -402,23 +411,30 @@ export function App() {
     return m;
   }, [sequents]);
 
-  // Sibling variations at the active node's parent in the Proof-DAG
   const parentNode = activeNode?.parent_id ? nodeById.get(activeNode.parent_id) ?? null : null;
   const siblingIds = parentNode ? parentNode.children_ids.filter((id) => nodeById.has(id)) : [];
   const childIds = activeNode ? activeNode.children_ids.filter((id) => nodeById.has(id)) : [];
 
-  const refutedCells = useMemo(
-    () => (activeNode?.sheet.cells ?? []).filter((c) => c.status === "refuted" && c.w_neg),
-    [activeNode],
-  );
-  const undecidableCells = useMemo(
+  const counterexampleCells = useMemo(
     () =>
       (activeNode?.sheet.cells ?? []).filter(
-        (c) => c.status === "undecidable" && (c.w_pos || c.w_neg) && !isCellOpenHole(c),
+        (c) =>
+          c.role !== "domain" &&
+          c.role !== "hypothesis" &&
+          Boolean(c.counterexample) &&
+          Object.keys(c.counterexample ?? {}).length > 0,
+      ),
+    [activeNode],
+  );
+  const erroneousCells = useMemo(
+    () =>
+      (activeNode?.sheet.cells ?? []).filter(
+        (c) => c.verification === "erroneous" && (c.diagnostic || c.scope_error),
       ),
     [activeNode],
   );
   const openGoals = activeNode?.verification?.proof_state?.goals ?? [];
+  const activeRules = activeNode?.sheet.rules ?? [];
 
   return (
     <div className="manuscript-shell">
@@ -543,7 +559,6 @@ export function App() {
               />
             </header>
 
-            {/* Quiet Proof-DAG navigation breadcrumbs (only when history or variations exist) */}
             {(parentNode || siblingIds.length > 1 || childIds.length > 0) && (
               <div
                 style={{
@@ -593,93 +608,37 @@ export function App() {
               </div>
             )}
 
-            {/* Single Composed Interactive Fitch Derivation (`Dragology` SVG) */}
             <FitchStage
               key={activeSequent.id}
               cells={optimisticCells ?? activeNode.sheet.cells}
-              rules={activeNode.sheet.rules ?? []}
               diagnostics={activeNode.verification?.diagnostics ?? []}
               darkMode={darkMode}
               searchingHole={searchingHole}
+              probedWitness={witness}
+              editingTarget={editingTarget}
+              onStartEditRow={setEditingTarget}
+              onCommitEditRow={handleCommitEditRow}
+              onTogglePlot={handleTogglePlot}
               onCommitCells={handleCommitCells}
-              onEditCellInline={(cell) => {
-                if (cell.depth === 0 && (cell.role === "domain" || cell.role === "hypothesis")) {
-                  return;
-                }
-                const cite =
-                  cell.rule && cell.rule !== "?"
-                    ? ` [${cell.rule}${cell.refs.length ? " " + cell.refs.join(", ") : ""}]`
-                    : "";
-                const prefix = cell.label && cell.role !== "goal" ? `${cell.label} : ` : "";
-                setInlineDraft({
-                  mode: "edit",
-                  cellId: cell.id,
-                  depth: cell.depth,
-                  text: `${prefix}${cell.formula}${cite}`,
-                });
-              }}
               onSearchHole={(cell) => void handleSearchHole(cell)}
             />
 
-            {/* Borderless in-place line input when typing a step */}
-            {inlineDraft ? (
-              <div className="inline-editor-row">
-                <span style={{ fontSize: "0.88rem", color: "var(--ink-faint)" }}>
-                  {"│ ".repeat(inlineDraft.depth + 1)}
-                </span>
-                <input
-                  className="inline-editor-input"
-                  value={inlineDraft.text}
-                  onChange={(e) =>
-                    setInlineDraft((d) => (d ? { ...d, text: e.target.value } : null))
-                  }
-                  placeholder="e.g. h1 : 0 <= (a - b)*(a - b) [Have: exact MathWars.int_sq_nonneg (a - b)]  (Tab indents bar)"
-                  autoFocus
-                  onKeyDown={(e) => {
-                    if (e.key === "Tab") {
-                      e.preventDefault();
-                      setInlineDraft((d) =>
-                        d
-                          ? {
-                              ...d,
-                              depth: Math.max(0, Math.min(5, d.depth + (e.shiftKey ? -1 : 1))),
-                            }
-                          : null,
-                      );
-                    } else if (e.key === "Enter") {
-                      e.preventDefault();
-                      submitInlineDraft();
-                    } else if (e.key === "Escape") {
-                      setInlineDraft(null);
-                    }
-                  }}
-                />
-                <button type="button" className="quiet-action" onClick={submitInlineDraft}>
-                  enter
-                </button>
-                <button
-                  type="button"
-                  className="quiet-action"
-                  onClick={() => setInlineDraft(null)}
-                >
-                  esc
-                </button>
-              </div>
-            ) : (
+            {!editingTarget && (
               <div style={{ marginTop: "0.35rem" }}>
                 <button
                   type="button"
                   className="quiet-action"
                   onClick={() => {
                     const openGoal = activeNode.sheet.cells.find((c) => isCellOpenHole(c));
-                    setInlineDraft({
+                    setEditingTarget({
+                      cellId: "",
                       mode: "append",
                       depth: openGoal ? openGoal.depth : 0,
-                      text: "",
+                      initialText: "",
                     });
                   }}
                 >
-                  + add line
+                  + add step
                 </button>
               </div>
             )}
@@ -688,7 +647,6 @@ export function App() {
               <p style={{ color: "var(--ink-refuted)", fontSize: "0.92rem" }}>{errorNotice}</p>
             )}
 
-            {/* Post-Solve Solutions (unlocked automatically upon reaching 0 open obligations) */}
             {solutions && solutions.unlocked && (
               <section className="solutions-section">
                 <div className="solutions-header">
@@ -731,7 +689,7 @@ export function App() {
                             await loadSolutionsIfUnlocked(activeSequent.id, solutionAxis);
                           }}
                         >
-                          Clear ({sol.clear_score.toFixed(2)})
+                          Clear ({(sol.matched_ratings?.clear ?? 0).toFixed(2)})
                         </button>
                         <button
                           type="button"
@@ -741,7 +699,7 @@ export function App() {
                             await loadSolutionsIfUnlocked(activeSequent.id, solutionAxis);
                           }}
                         >
-                          Clever ({sol.clever_score.toFixed(2)})
+                          Clever ({(sol.matched_ratings?.clever ?? 0).toFixed(2)})
                         </button>
                       </span>
                     </div>
@@ -761,20 +719,22 @@ export function App() {
         )}
       </main>
 
-      {/* Right Tufte Margin Column: Linked Domain Figure + Constructive Judgments */}
+      {/* Right Tufte Margin Column: Linked Domain/Truth-World Probe + Rules + Obligations */}
       <aside className="margin-column">
         {activeSequent && activeNode && (
           <>
             <DomainFigure
               key={activeSequent.id}
-              sheet={activeNode.sheet}
+              sheet={{
+                ...activeNode.sheet,
+                cells: optimisticCells ?? activeNode.sheet.cells,
+              }}
               fallbackExpression={activeSequent.repl_expression}
               witness={witness}
               onWitnessChange={setWitness}
               darkMode={darkMode}
             />
 
-            {/* Verification status */}
             {activeNode.verification?.verified && (
               <div className="margin-section">
                 <div className="margin-label">Derivation Verified</div>
@@ -785,50 +745,94 @@ export function App() {
               </div>
             )}
 
-            {/* Constructive Countermodel Witnesses (`Refuted`) */}
-            {refutedCells.map((c) => (
+            {erroneousCells.map((c) => (
               <div key={c.id} className="margin-section">
-                <div className="margin-label">Countermodel Witness</div>
+                <div className="margin-label">Error Hole ({c.label || c.id})</div>
                 <div style={{ color: "var(--ink-refuted)" }}>
-                  Refuted at{" "}
-                  {Object.entries(c.w_neg ?? {})
+                  {c.diagnostic || c.scope_error}
+                </div>
+              </div>
+            ))}
+
+            {counterexampleCells.map((c) => (
+              <div key={c.id} className="margin-section">
+                <div className="margin-label">
+                  Counterexample ({c.label || c.id})
+                </div>
+                <div style={{ color: "var(--ink-refuted)" }}>
+                  Fails at{" "}
+                  {Object.entries(c.counterexample ?? {})
                     .map(([k, v]) => `${k} = ${v}`)
                     .join(", ")}
-                  .{" "}
-                  <button
-                    type="button"
-                    className="quiet-action"
-                    style={{ color: "var(--ink-refuted)", textDecoration: "underline" }}
-                    onClick={() => void dispatchDagOp(["@negate", c.id])}
-                  >
-                    negate with witness
-                  </button>
+                  {c.witness ? (
+                    <span style={{ color: "var(--ink-muted)" }}>
+                      {" "}
+                      (holds at{" "}
+                      {Object.entries(c.witness)
+                        .map(([k, v]) => `${k} = ${v}`)
+                        .join(", ")}
+                      ).
+                    </span>
+                  ) : (
+                    <>
+                      .{" "}
+                      <button
+                        type="button"
+                        className="quiet-action"
+                        style={{ color: "var(--ink-refuted)", textDecoration: "underline" }}
+                        onClick={() => void dispatchDagOp(["@negate", c.id])}
+                      >
+                        negate claim
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             ))}
 
-            {/* Scope Independence (`Undecidable from Γ`) */}
-            {undecidableCells.map((c) => (
-              <div key={c.id} className="margin-section">
-                <div className="margin-label">Undecidable from Γ</div>
-                <div>
-                  Line {c.label || c.id} holds at (
-                  {Object.entries(c.w_pos ?? {})
-                    .map(([k, v]) => `${k}=${v}`)
-                    .join(", ")}
-                  ) and fails at (
-                  {Object.entries(c.w_neg ?? {})
-                    .map(([k, v]) => `${k}=${v}`)
-                    .join(", ")}
-                  ); strengthen an enclosing hypothesis.
-                </div>
+            {activeRules.length > 0 && !activeNode.verification?.verified && (
+              <div className="margin-section">
+                <div className="margin-label">Theory & Subproof Rules</div>
+                {activeRules.map((rule) => {
+                  const apps = computeRuleApplications(
+                    optimisticCells ?? activeNode.sheet.cells,
+                    rule,
+                  );
+                  return (
+                    <div key={rule.id} style={{ marginBottom: "0.45rem" }}>
+                      <div
+                        style={{
+                          fontFamily: "var(--font-math)",
+                          color: rule.from_subproof ? "var(--ink-proved)" : "var(--ink)",
+                          fontSize: "0.94rem",
+                        }}
+                      >
+                        {rule.from_subproof ? `§ ${rule.label}` : rule.label}
+                      </div>
+                      {apps.length > 0 && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "0.35rem" }}>
+                          {apps.slice(0, 3).map((app, i) => (
+                            <button
+                              key={i}
+                              type="button"
+                              className="quiet-action"
+                              style={{ fontSize: "0.82rem", padding: "0.1rem 0.3rem" }}
+                              onClick={() => handleCommitCells(app.nextCells)}
+                            >
+                              + {app.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            ))}
+            )}
 
-            {/* Open Typed Holes (`lean-beam` ProofState) */}
             {openGoals.length > 0 && (
               <div className="margin-section">
-                <div className="margin-label">Open Obligations ({openGoals.length})</div>
+                <div className="margin-label">Indeterminate Holes ({openGoals.length})</div>
                 {openGoals.map((g, idx) => (
                   <div
                     key={idx}
@@ -838,23 +842,12 @@ export function App() {
                       marginBottom: "0.45rem",
                     }}
                   >
-                    {g.userName ? <em style={{ color: "var(--ink-muted)" }}>{g.userName}: </em> : null}
+                    {g.userName ? (
+                      <em style={{ color: "var(--ink-muted)" }}>{g.userName}: </em>
+                    ) : null}
                     ⊢ {g.target}
                   </div>
                 ))}
-              </div>
-            )}
-
-            {/* Subtle interaction guide */}
-            {!activeNode.verification?.verified && (
-              <div className="margin-section" style={{ fontSize: "0.88rem" }}>
-                <div className="margin-label">Direct Manipulation</div>
-                <div>
-                  Click a goal connective (<em>→</em>, <em>¬</em>, <em>∧</em>) to open a
-                  subordinate Fitch bar. Drag any visible hypothesis, term, or lemma onto a
-                  matching formula to link or rewrite; click <em>?</em> on an open obligation to
-                  branch-search.
-                </div>
               </div>
             )}
           </>

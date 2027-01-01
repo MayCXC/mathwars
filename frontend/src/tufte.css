@@ -1,6 +1,6 @@
 /* Borderless mathematical manuscript layout & palette adapted from Edward Tufte's tufte.css
    (https://github.com/edwardtufte/tufte-css) paired with STIX Two Text / STIX Two Math.
-   Zero decorative borders: only Fitch derivation scope bars and plot axes carry ink strokes. */
+   Zero decorative borders: only Fitch derivation scope bars, Desmos visibility circles, and plot axes carry ink strokes. */
 
 :root {
   --paper: #fffff8;
@@ -70,8 +70,8 @@ textarea {
 
 .manuscript-shell {
   display: grid;
-  grid-template-columns: 216px minmax(540px, 1fr) 340px;
-  gap: 3.2rem;
+  grid-template-columns: 216px minmax(520px, 1fr) 332px;
+  gap: 3rem;
   max-width: 1460px;
   margin: 0 auto;
   padding: 2.4rem 2.5rem 5rem;
@@ -98,7 +98,6 @@ textarea {
   }
 }
 
-/* Left quiet table-of-contents index */
 .toc-column {
   position: sticky;
   top: 2rem;
@@ -191,7 +190,6 @@ textarea {
   cursor: default;
 }
 
-/* Center derivation manuscript */
 .derivation-column {
   min-width: 0;
 }
@@ -218,21 +216,38 @@ textarea {
   margin-bottom: 1.4rem;
 }
 
-.inline-editor-row {
+/* Dragology ComponentHost (`<foreignObject>`) in-place row input */
+.hosted-fitch-editor {
   display: flex;
-  align-items: baseline;
-  gap: 0.75rem;
-  margin: 0.5rem 0 1.1rem;
-  padding: 0.45rem 0.65rem;
+  align-items: center;
+  gap: 0.45rem;
+  width: 100%;
+  height: 100%;
+  padding: 0 0.4rem;
   background: var(--paper-subtle);
   border-radius: 3px;
 }
 
-.inline-editor-input {
+.hosted-fitch-input {
   flex: 1;
+  min-width: 0;
   font-family: var(--font-math);
-  font-size: 1.05rem;
-  padding: 0.2rem 0;
+  font-size: 1.03rem;
+  color: var(--ink);
+}
+
+.hosted-fitch-input::placeholder {
+  color: var(--ink-faint);
+  font-style: italic;
+}
+
+.inline-editor-input {
+  width: 100%;
+  font-family: var(--font-math);
+  font-size: 1.02rem;
+  padding: 0.22rem 0.35rem;
+  background: var(--paper-subtle);
+  border-radius: 3px;
 }
 
 .inline-editor-input::placeholder {
@@ -240,7 +255,6 @@ textarea {
   font-style: italic;
 }
 
-/* Right Tufte marginnote & domain figure column */
 .margin-column {
   position: sticky;
   top: 2.2rem;
@@ -250,7 +264,7 @@ textarea {
 }
 
 .margin-section {
-  margin-bottom: 1.9rem;
+  margin-bottom: 1.85rem;
 }
 
 .margin-label {
@@ -263,7 +277,7 @@ textarea {
 
 .witness-readout {
   font-family: var(--font-math);
-  font-size: 0.98rem;
+  font-size: 0.96rem;
   color: var(--ink);
   margin-top: 0.45rem;
 }
@@ -316,7 +330,10 @@ textarea {
   color: var(--ink);
 }
 
-/* Override Dragology SVG overflow so floating dragged subformulas glide freely */
+.fitch-stage-wrap {
+  width: 100%;
+}
+
 .fitch-stage-wrap svg,
 .domain-stage-wrap svg {
   overflow: visible;

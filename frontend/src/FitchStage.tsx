@@ -5,17 +5,19 @@ import {
   type Svgx,
   translate,
 } from "dragology";
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   collectOccurrences,
-  computeDragMovesForRule,
   computeDragMovesForSubformula,
   computeRootConnectiveAction,
+  computeRowOutlineMoves,
   isCellOpenHole,
+  stampCellIntrinsicIds,
+  stripIntrinsicIds,
   type SubformulaOccurrence,
 } from "./mathEngine";
 import { layoutMathBox } from "./mathSvgLayout";
-import type { KernelDiagnostic, MathJson, SheetCell, TheoryRule } from "./types";
+import type { KernelDiagnostic, MathJson, SheetCell } from "./types";
 
 export interface FitchDragState {
   cells: SheetCell[];
@@ -23,37 +25,50 @@ export interface FitchDragState {
   commitReady?: boolean;
 }
 
+export interface InlineRowEditTarget {
+  cellId: string;
+  mode: "edit" | "append";
+  depth: number;
+  initialText: string;
+}
+
 interface FitchPalette {
   ink: string;
   muted: string;
   faint: string;
-  proved: string;
-  refuted: string;
+  verified: string;
+  erroneous: string;
   hole: string;
   linkWash: string;
   linkInk: string;
+  errorWash: string;
+  paper: string;
 }
 
 const LIGHT_PALETTE: FitchPalette = {
   ink: "#111111",
   muted: "#5a5953",
   faint: "#8a8880",
-  proved: "#1b5e43",
-  refuted: "#99261f",
+  verified: "#1b5e43",
+  erroneous: "#99261f",
   hole: "#7c5816",
   linkWash: "rgba(29, 78, 216, 0.12)",
   linkInk: "#1e40af",
+  errorWash: "rgba(153, 38, 31, 0.08)",
+  paper: "#fffff8",
 };
 
 const DARK_PALETTE: FitchPalette = {
   ink: "#dddddd",
   muted: "#9a9890",
   faint: "#6c6a63",
-  proved: "#6ee7b7",
-  refuted: "#f88b84",
+  verified: "#6ee7b7",
+  erroneous: "#f88b84",
   hole: "#fcd34d",
   linkWash: "rgba(96, 165, 250, 0.18)",
   linkInk: "#93c5fd",
+  errorWash: "rgba(248, 139, 132, 0.11)",
+  paper: "#151515",
 };
 
 interface BarSpan {
@@ -68,10 +83,13 @@ function computeFitchBarSpans(visCells: SheetCell[]): BarSpan[] {
   const spans: BarSpan[] = [];
   if (visCells.length === 0) return spans;
 
-  // Outer categorical/hypothetical main proof spine (depth 0)
   let mainLastHyp: number | null = null;
   for (let i = 0; i < visCells.length; i++) {
-    if (visCells[i].depth === 0 && visCells[i].role === "hypothesis" && mainLastHyp === (i === 0 ? null : i - 1)) {
+    if (
+      visCells[i].depth === 0 &&
+      visCells[i].role === "hypothesis" &&
+      mainLastHyp === (i === 0 ? null : i - 1)
+    ) {
       mainLastHyp = i;
     } else if (visCells[i].depth === 0 && visCells[i].role !== "hypothesis") {
       break;
@@ -84,7 +102,6 @@ function computeFitchBarSpans(visCells: SheetCell[]): BarSpan[] {
     lastHypVisIdx: mainLastHyp,
   });
 
-  // Nested subordinate proof bars (depth >= 1)
   const maxD = Math.max(0, ...visCells.map((c) => c.depth));
   for (let d = 1; d <= maxD; d++) {
     let i = 0;
@@ -117,35 +134,124 @@ function computeFitchBarSpans(visCells: SheetCell[]): BarSpan[] {
   return spans;
 }
 
+/**
+ * Dragology ComponentHost (`<foreignObject>`) portal component for in-place Fitch row editing.
+ * Per Dragology docs/AGENTS.md: HTML inside `<foreignObject>` must be encapsulated in a React
+ * component, and interactive controls stop `onPointerDown` propagation.
+ */
+function HostedRowEditor({
+  initialText,
+  depth,
+  onSubmit,
+  onIndentDelta,
+  onCancel,
+}: {
+  initialText: string;
+  depth: number;
+  onSubmit: (text: string, finalDepth: number) => void;
+  onIndentDelta: (nextDepth: number) => void;
+  onCancel: () => void;
+}) {
+  const [text, setText] = useState(initialText);
+  const [curDepth, setCurDepth] = useState(depth);
+
+  useEffect(() => {
+    setCurDepth(depth);
+  }, [depth]);
+
+  return (
+    <div
+      className="hosted-fitch-editor"
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <input
+        className="hosted-fitch-input"
+        value={text}
+        autoFocus
+        placeholder="h1 : 0 <= (a - b)*(a - b) [Have: exact MathWars.int_sq_nonneg (a - b)]  (Tab indents bar)"
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Tab") {
+            e.preventDefault();
+            const nextD = Math.max(0, Math.min(5, curDepth + (e.shiftKey ? -1 : 1)));
+            setCurDepth(nextD);
+            onIndentDelta(nextD);
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            onSubmit(text, curDepth);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            onCancel();
+          }
+        }}
+      />
+      <button
+        type="button"
+        className="quiet-action"
+        onClick={() => onSubmit(text, curDepth)}
+      >
+        ↵
+      </button>
+      <button type="button" className="quiet-action" onClick={onCancel}>
+        esc
+      </button>
+    </div>
+  );
+}
+
 export interface FitchStageProps {
   cells: SheetCell[];
-  rules: TheoryRule[];
   diagnostics: KernelDiagnostic[];
   darkMode: boolean;
   searchingHole: boolean;
+  probedWitness: { x: number; y: number };
+  editingTarget: InlineRowEditTarget | null;
+  onStartEditRow: (target: InlineRowEditTarget | null) => void;
+  onCommitEditRow: (target: InlineRowEditTarget, rawText: string, finalDepth: number) => void;
+  onTogglePlot: (cellIds: string[], nextVal: boolean) => void;
   onCommitCells: (nextCells: SheetCell[]) => void;
-  onEditCellInline: (cell: SheetCell) => void;
   onSearchHole: (cell: SheetCell) => void;
 }
 
 const FONT_SIZE = 19;
-const NUM_COL_W = 28;
-const BAR_INDENT = 20; // ~1.6em per subordinate Fitch scope (`fitch.sty`)
+const NUM_COL_W = 24;
+const TOGGLE_X = 36;
+const BARS_START_X = 52;
+const BAR_INDENT = 20;
 const FORMULA_PAD_L = 12;
-const STAGE_WIDTH = 640;
-const JUST_COL_X = 485;
 
 export function FitchStage({
   cells,
-  rules,
   diagnostics,
   darkMode,
   searchingHole,
+  probedWitness,
+  editingTarget,
+  onStartEditRow,
+  onCommitEditRow,
+  onTogglePlot,
   onCommitCells,
-  onEditCellInline,
   onSearchHole,
 }: FitchStageProps) {
   const pal = darkMode ? DARK_PALETTE : LIGHT_PALETTE;
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [stageWidth, setStageWidth] = useState<number>(640);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.floor(entry.contentRect.width);
+        if (w >= 360) setStageWidth(w);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const justColX = Math.max(360, stageWidth - 135);
 
   const diagByCell = useMemo(() => {
     const m = new Map<string, string>();
@@ -157,19 +263,23 @@ export function FitchStage({
     return m;
   }, [diagnostics]);
 
-  const controlledState = useMemo<FitchDragState>(
-    () => ({ cells, highlightIds: [] }),
+  const stampedCells = useMemo(
+    () => cells.map((c) => stampCellIntrinsicIds(c)),
     [cells],
   );
 
-  // Measure total stage height dynamically from cell contents & rule header
+  const controlledState = useMemo<FitchDragState>(
+    () => ({ cells: stampedCells, highlightIds: [] }),
+    [stampedCells],
+  );
+
   const stageHeight = useMemo(() => {
     const domainVars = cells.filter((c) => c.role === "domain");
     const visCount = cells.filter((c) => c.role !== "domain").length;
-    const rulesH = rules.length > 0 ? 34 + Math.ceil(rules.length / 2) * 28 : 0;
     const domH = domainVars.length > 0 ? 28 : 0;
-    return Math.max(180, rulesH + domH + visCount * 46 + 36);
-  }, [cells, rules]);
+    const extraAppend = editingTarget?.mode === "append" ? 44 : 0;
+    return Math.max(150, domH + visCount * 46 + extraAppend + 32);
+  }, [cells, editingTarget]);
 
   const draggable: Draggable<FitchDragState> = useMemo(
     () =>
@@ -177,7 +287,6 @@ export function FitchStage({
         const curCells = state.cells;
         const highlighted = new Set(state.highlightIds);
 
-        // Index all subformula occurrences in current state (skip drag-spec construction during tracking renders!)
         const occByNodeId = new Map<string, SubformulaOccurrence>();
         if (!isTracking) {
           curCells.forEach((c, idx) => {
@@ -187,125 +296,68 @@ export function FitchStage({
           });
         }
 
-        // Build Dragology spec for any subformula node
-        const buildNodeDragSpec = (nodeId: string, _path: number[], _node: MathJson) => {
-          if (isTracking) return undefined;
+        const buildNodeDragSpec = (nodeId: string, _path: number[], _rawNode: MathJson) => {
+          if (isTracking || editingTarget) return undefined;
           const occ = occByNodeId.get(nodeId);
           if (!occ) return undefined;
           const moves = computeDragMovesForSubformula(curCells, occ);
           if (moves.length === 0) return undefined;
 
           return () => {
-            const targetIds = moves.map((m) => m.targetNodeId);
+            const targetIds = moves
+              .map((m) => m.targetNodeId)
+              .filter((x): x is string => Boolean(x));
             const hiState: FitchDragState = {
               cells: curCells,
               highlightIds: targetIds,
             };
             const specs: DragSpec<FitchDragState>[] = moves.map((m) => {
-              const targetState: FitchDragState = {
+              const commitState: FitchDragState = {
                 cells: m.nextCells,
                 highlightIds: [],
                 commitReady: true,
               };
+              if (m.mode === "repositional") {
+                // graspable-math.tsx line 611: repositional floating preview over intrinsic subterm IDs!
+                const previewState: FitchDragState = {
+                  cells: m.previewCells ?? m.nextCells,
+                  highlightIds: [],
+                };
+                return d.fixed(previewState).onDrop(commitState).withFloating();
+              }
               const base = d
-                .dropTarget(m.targetNodeId, targetState, { boundsState: hiState })
+                .dropTarget(m.targetNodeId!, commitState, { boundsState: hiState })
                 .withFloating();
               return m.continueNodeId
                 ? base.withChaining({ draggedId: m.continueNodeId, transition: 180 })
                 : base;
             });
             const far = d.fixed(hiState).onDrop(state).withFloating();
-            return d.closest(specs).withBranchTransition(160).whenFar(far);
+            return d.closest(specs).withBranchTransition(150).whenFar(far);
           };
         };
 
-        // 1. Top Draggable Lemmas & Closed-Subproof Rules ("eat itself")
-        let cursorY = 14;
-        const ruleElements: Svgx[] = [];
-        if (rules.length > 0) {
-          ruleElements.push(
-            <text
-              dragologyKey="lemmas-hdr"
-              x={NUM_COL_W + 8}
-              y={cursorY + 10}
-              fontSize={12}
-              fontFamily='"STIX Two Text", serif'
-              fontStyle="italic"
-              fill={pal.faint}
-              pointerEvents="none"
-            >
-              Lemmas (drag onto a term to apply)
-            </text>,
-          );
-          cursorY += 24;
+        const buildRowOutlineDragSpec = (fullIdx: number) => {
+          if (isTracking || editingTarget) return undefined;
+          const rowCandidates = computeRowOutlineMoves(curCells, fullIdx);
+          if (rowCandidates.length <= 1) return undefined;
+          return () => {
+            const states: FitchDragState[] = rowCandidates.map((nextCells) => ({
+              cells: nextCells,
+              highlightIds: [],
+              commitReady: true,
+            }));
+            return d.closest(states).whenFar(state).withFloating();
+          };
+        };
 
-          rules.forEach((rule, rIdx) => {
-            const col = rIdx % 2;
-            const rx = NUM_COL_W + 8 + col * 285;
-            const ry = cursorY + Math.floor(rIdx / 2) * 27;
-            const ruleElemId = `lemma-${rule.id}`;
-            const ruleMoves = isTracking ? [] : computeDragMovesForRule(curCells, rule);
-
-            const ruleDrag =
-              ruleMoves.length > 0
-                ? () => {
-                    const hiState: FitchDragState = {
-                      cells: curCells,
-                      highlightIds: ruleMoves.map((m) => m.targetNodeId),
-                    };
-                    const specs = ruleMoves.map((m) =>
-                      d
-                        .dropTarget(
-                          m.targetNodeId,
-                          { cells: m.nextCells, highlightIds: [], commitReady: true },
-                          { boundsState: hiState },
-                        )
-                        .withFloating(),
-                    );
-                    const far = d.fixed(hiState).onDrop(state).withFloating();
-                    return d.closest(specs).withBranchTransition(160).whenFar(far);
-                  }
-                : undefined;
-
-            ruleElements.push(
-              <g
-                id={ruleElemId}
-                transform={translate(rx, ry)}
-                dragologyOnDrag={ruleDrag}
-                dragologyZIndex={draggedId === ruleElemId ? "/3" : undefined}
-                style={ruleDrag ? { cursor: "grab" } : { opacity: 0.55 }}
-              >
-                <rect
-                  x={-4}
-                  y={-13}
-                  width={268}
-                  height={22}
-                  rx={3}
-                  fill="transparent"
-                />
-                <text
-                  x={0}
-                  y={2}
-                  fontSize={14.5}
-                  fontFamily='"STIX Two Math", "STIX Two Text", serif'
-                  fill={rule.from_subproof ? pal.proved : pal.muted}
-                  pointerEvents="none"
-                >
-                  {rule.from_subproof ? `§ ${rule.label}` : rule.label}
-                </text>
-              </g>,
-            );
-          });
-          cursorY += Math.ceil(rules.length / 2) * 27 + 14;
-        }
-
-        // 2. Separate Flagged Domain Variables (`[a, b ∈ ℤ]`) at head of outer Fitch bar
         const domainCells = curCells.filter((c) => c.role === "domain" && c.domain);
         const visEntries: { cell: SheetCell; fullIdx: number }[] = [];
         curCells.forEach((c, fullIdx) => {
           if (c.role !== "domain") visEntries.push({ cell: c, fullIdx });
         });
 
+        let cursorY = 10;
         const proofTopY = cursorY;
         const headerElements: Svgx[] = [];
         if (domainCells.length > 0) {
@@ -335,7 +387,7 @@ export function FitchStage({
           headerElements.push(
             <text
               dragologyKey="flagged-vars"
-              x={NUM_COL_W + 14}
+              x={BARS_START_X + 10}
               y={cursorY + 15}
               fontSize={15}
               fontFamily='"STIX Two Math", "STIX Two Text", serif'
@@ -348,7 +400,6 @@ export function FitchStage({
           cursorY += 26;
         }
 
-        // 3. Layout each visible Fitch row (`{ w, asc, desc, draw }`)
         const rowMetrics: {
           topY: number;
           baselineY: number;
@@ -359,9 +410,17 @@ export function FitchStage({
         const rowElements: Svgx[] = [];
 
         visEntries.forEach(({ cell, fullIdx }, visIdx) => {
-          const introAction = computeRootConnectiveAction(curCells, fullIdx);
+          const introAction = computeRootConnectiveAction(curCells, fullIdx, probedWitness);
           const isOpen = isCellOpenHole(cell);
-          const formulaX = NUM_COL_W + 10 + cell.depth * BAR_INDENT + FORMULA_PAD_L;
+          const isEditingThis =
+            editingTarget?.mode === "edit" && editingTarget.cellId === cell.id;
+          const activeDepth = isEditingThis ? editingTarget.depth : cell.depth;
+          const formulaX = BARS_START_X + activeDepth * BAR_INDENT + FORMULA_PAD_L;
+          const isLockedHeader =
+            cell.depth === 0 && (cell.role === "domain" || cell.role === "hypothesis");
+          const diagErr = diagByCell.get(cell.id) || cell.diagnostic || cell.scope_error;
+          const isErroneous = Boolean(diagErr) || cell.verification === "erroneous";
+          const hasCounterexample = cell.counterexample !== null && !isOpen;
 
           const box = layoutMathBox(
             cell.math_json,
@@ -369,12 +428,7 @@ export function FitchStage({
             {
               cellId: cell.id,
               fontSize: FONT_SIZE,
-              inkColor:
-                cell.status === "refuted"
-                  ? pal.refuted
-                  : isOpen
-                    ? pal.ink
-                    : pal.ink,
+              inkColor: isErroneous || hasCounterexample ? pal.erroneous : pal.ink,
               mutedColor: pal.muted,
               linkWashColor: pal.linkWash,
               linkInkColor: pal.linkInk,
@@ -388,7 +442,7 @@ export function FitchStage({
                       highlightIds: [],
                       commitReady: true,
                     };
-                    setState(nextState, { transition: 260 });
+                    setState(nextState, { transition: 240 });
                     onCommitCells(introAction.nextCells);
                   }
                 : null,
@@ -399,117 +453,211 @@ export function FitchStage({
           const rowTop = cursorY;
           const asc = Math.max(17, box.asc);
           const desc = Math.max(9, box.desc);
-          const baselineY = rowTop + asc + 6;
-          const rowBottom = baselineY + desc + 10;
+          const baselineOffset = asc + 6;
+          const rowHeight = baselineOffset + desc + 10;
+          const rowBottom = rowTop + rowHeight;
 
           let curX = formulaX;
           const prefixEls: Svgx[] = [];
-          if (isOpen) {
-            prefixEls.push(
-              <text
-                dragologyKey="turnstile"
-                x={curX}
-                y={baselineY}
-                fontSize={17}
-                fontFamily='"STIX Two Math", serif'
-                fill={pal.hole}
-                pointerEvents="none"
-              >
-                ⊢
-              </text>,
-            );
-            curX += 18;
-          } else if (cell.label && cell.role !== "goal") {
-            const lblStr = `${cell.label} :`;
-            prefixEls.push(
-              <text
-                dragologyKey="lbl"
-                x={curX}
-                y={baselineY}
-                fontSize={15.5}
-                fontStyle="italic"
-                fontFamily='"STIX Two Text", serif'
-                fill={pal.faint}
-                pointerEvents="none"
-              >
-                {lblStr}
-              </text>,
-            );
-            curX += lblStr.length * 8.4 + 10;
+          if (!isEditingThis) {
+            if (isOpen) {
+              prefixEls.push(
+                <text
+                  dragologyKey="turnstile"
+                  x={curX}
+                  y={baselineOffset}
+                  fontSize={17}
+                  fontFamily='"STIX Two Math", serif'
+                  fill={pal.hole}
+                  pointerEvents="none"
+                >
+                  ⊢
+                </text>,
+              );
+              curX += 18;
+            } else if (cell.label && cell.role !== "goal") {
+              const sep = cell.role === "let" ? ":=" : ":";
+              const lblStr = `${cell.label} ${sep}`;
+              prefixEls.push(
+                <text
+                  dragologyKey="lbl"
+                  x={curX}
+                  y={baselineOffset}
+                  fontSize={15.5}
+                  fontStyle="italic"
+                  fontFamily='"STIX Two Text", serif'
+                  fill={pal.faint}
+                  pointerEvents="none"
+                >
+                  {lblStr}
+                </text>,
+              );
+              curX += lblStr.length * 8.2 + 10;
+            }
           }
 
-          // Justification text on right flush tabular column
           let justText = cell.rule === "Hypothesis" ? "Hyp" : cell.rule;
           if (cell.refs.length > 0 && !isOpen) {
             justText = `${justText} ${cell.refs.join(", ")}`;
           }
           if (isOpen) {
-            justText = searchingHole ? "…" : "?";
+            justText = searchingHole ? "…" : "◯";
           }
 
-          const diagErr = diagByCell.get(cell.id) || cell.scope_error;
+          const rowColor = cell.plot_color || pal.muted;
+          const openEdit = () => {
+            if (isLockedHeader) return;
+            const cite =
+              cell.rule && !isOpen
+                ? ` [${cell.rule}${cell.refs.length ? " " + cell.refs.join(", ") : ""}]`
+                : "";
+            const sep = cell.role === "let" ? ":=" : ":";
+            const prefix = cell.label && cell.role !== "goal" ? `${cell.label} ${sep} ` : "";
+            onStartEditRow({
+              cellId: cell.id,
+              mode: "edit",
+              depth: cell.depth,
+              initialText: `${prefix}${cell.formula}${cite}`,
+            });
+          };
+
+          const handleCircleToggle = (e: React.MouseEvent) => {
+            e.stopPropagation();
+            if (cell.depth >= 1 && cell.role === "hypothesis") {
+              const scopeIds: string[] = [cell.id];
+              for (let k = visIdx + 1; k < visEntries.length; k++) {
+                if (visEntries[k].cell.depth >= cell.depth) {
+                  scopeIds.push(visEntries[k].cell.id);
+                } else {
+                  break;
+                }
+              }
+              onTogglePlot(scopeIds, !cell.plotted);
+            } else {
+              onTogglePlot([cell.id], !cell.plotted);
+            }
+          };
+
+          const rowOutlineDrag = buildRowOutlineDragSpec(fullIdx);
 
           rowElements.push(
             <g
               id={`row-${cell.id}`}
-              onDoubleClick={() => onEditCellInline(cell)}
+              transform={translate(0, rowTop)}
+              dragologyZIndex={draggedId === `row-${cell.id}` ? "/3" : undefined}
+              dragologyEmergeFrom={cell.emergeFromId}
+              dragologyOnDrag={rowOutlineDrag}
+              onDoubleClick={openEdit}
             >
-              {/* Line numeral */}
+              <rect
+                dragologyKey="err-membrane"
+                x={formulaX - 6}
+                y={2}
+                width={Math.max(120, justColX - formulaX + 60)}
+                height={rowHeight - 6}
+                rx={4}
+                fill={pal.errorWash}
+                stroke={pal.erroneous}
+                strokeWidth={1}
+                strokeDasharray="3 3"
+                opacity={isErroneous && !isEditingThis ? 1 : 0}
+                pointerEvents="none"
+              />
+
               <text
-                x={NUM_COL_W - 4}
-                y={baselineY}
+                dragologyKey="numeral"
+                x={NUM_COL_W - 2}
+                y={baselineOffset}
                 textAnchor="end"
                 fontSize={13.5}
                 fontFamily='"STIX Two Text", serif'
                 fill={pal.faint}
-                pointerEvents="none"
+                style={rowOutlineDrag ? { cursor: "grab" } : undefined}
               >
                 {visIdx + 1}
               </text>
 
-              {prefixEls}
-
-              {/* Recursive 2D SVG math formula */}
-              {box.draw(curX, baselineY)}
-
-              {/* Flush justification column */}
               <g
-                transform={translate(JUST_COL_X, baselineY)}
-                onClick={
-                  isOpen
-                    ? (e) => {
-                        e.stopPropagation();
-                        onSearchHole(cell);
-                      }
-                    : () => onEditCellInline(cell)
-                }
+                dragologyKey="plot-toggle"
+                transform={translate(TOGGLE_X, baselineOffset - 5)}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={handleCircleToggle}
                 style={{ cursor: "pointer" }}
               >
-                <text
-                  x={0}
-                  y={0}
-                  fontSize={isOpen ? 16.5 : 14.5}
-                  fontStyle={isOpen ? "italic" : "normal"}
-                  fontFamily='"STIX Two Text", serif'
-                  fill={
-                    diagErr
-                      ? pal.refuted
-                      : isOpen
-                        ? pal.hole
-                        : cell.status === "proved"
-                          ? pal.proved
-                          : pal.muted
-                  }
-                >
-                  {justText}
-                </text>
+                <circle r={9} fill="transparent" />
+                <circle
+                  r={4.8}
+                  fill={cell.plotted ? rowColor : "transparent"}
+                  stroke={rowColor}
+                  strokeWidth={1.35}
+                  opacity={cell.plotted ? 0.92 : 0.45}
+                />
               </g>
+
+              {isEditingThis ? (
+                <foreignObject
+                  x={formulaX - 4}
+                  y={3}
+                  width={Math.max(240, stageWidth - formulaX - 8)}
+                  height={38}
+                >
+                  <HostedRowEditor
+                    initialText={editingTarget.initialText}
+                    depth={editingTarget.depth}
+                    onIndentDelta={(nextDepth) =>
+                      onStartEditRow({ ...editingTarget, depth: nextDepth })
+                    }
+                    onSubmit={(txt, finalDepth) =>
+                      onCommitEditRow(editingTarget, txt, finalDepth)
+                    }
+                    onCancel={() => onStartEditRow(null)}
+                  />
+                </foreignObject>
+              ) : (
+                <g dragologyKey="row-body">
+                  {prefixEls}
+                  {box.draw(curX, baselineOffset)}
+
+                  <g
+                    dragologyKey="just-col"
+                    transform={translate(justColX, baselineOffset)}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={
+                      isOpen
+                        ? (e) => {
+                            e.stopPropagation();
+                            onSearchHole(cell);
+                          }
+                        : openEdit
+                    }
+                    style={{ cursor: isLockedHeader ? "default" : "pointer" }}
+                  >
+                    <text
+                      x={0}
+                      y={0}
+                      fontSize={isOpen ? 16 : 14.5}
+                      fontFamily='"STIX Two Text", serif'
+                      fill={
+                        isErroneous
+                          ? pal.erroneous
+                          : isOpen
+                            ? pal.hole
+                            : cell.verification === "verified"
+                              ? pal.verified
+                              : pal.muted
+                      }
+                    >
+                      {justText}
+                    </text>
+                  </g>
+                </g>
+              )}
             </g>,
           );
 
           rowMetrics.push({
             topY: rowTop,
-            baselineY,
+            baselineY: rowTop + baselineOffset,
             bottomY: rowBottom,
             formulaX,
             formulaRightX: curX + box.w,
@@ -517,11 +665,43 @@ export function FitchStage({
           cursorY = rowBottom;
         });
 
-        // 4. Draw Continuous Unbroken Monochrome Vertical Fitch Scope Bars + Horizontal Assumption Shelves
+        if (editingTarget?.mode === "append") {
+          const appendX = BARS_START_X + editingTarget.depth * BAR_INDENT + FORMULA_PAD_L;
+          rowElements.push(
+            <g id="row-append-draft" transform={translate(0, cursorY)}>
+              <foreignObject
+                x={appendX - 4}
+                y={3}
+                width={Math.max(240, stageWidth - appendX - 8)}
+                height={38}
+              >
+                <HostedRowEditor
+                  initialText={editingTarget.initialText}
+                  depth={editingTarget.depth}
+                  onIndentDelta={(nextDepth) =>
+                    onStartEditRow({ ...editingTarget, depth: nextDepth })
+                  }
+                  onSubmit={(txt, finalDepth) =>
+                    onCommitEditRow(editingTarget, txt, finalDepth)
+                  }
+                  onCancel={() => onStartEditRow(null)}
+                />
+              </foreignObject>
+            </g>,
+          );
+          cursorY += 44;
+        }
+
         const barElements: Svgx[] = [];
-        const spans = computeFitchBarSpans(visEntries.map((e) => e.cell));
+        const spans = computeFitchBarSpans(
+          visEntries.map((e) =>
+            editingTarget?.mode === "edit" && editingTarget.cellId === e.cell.id
+              ? { ...e.cell, depth: editingTarget.depth }
+              : e.cell,
+          ),
+        );
         spans.forEach((sp, sIdx) => {
-          const barX = NUM_COL_W + 10 + sp.depth * BAR_INDENT;
+          const barX = BARS_START_X + sp.depth * BAR_INDENT;
           const y1 =
             sp.depth === 0 && domainCells.length > 0
               ? proofTopY + 3
@@ -536,7 +716,7 @@ export function FitchStage({
               x2={barX}
               y2={y2}
               stroke={pal.ink}
-              strokeWidth={1.15}
+              strokeWidth={1.2}
               pointerEvents="none"
             />,
           );
@@ -555,7 +735,7 @@ export function FitchStage({
                 x2={barX + shelfW}
                 y2={shelfY}
                 stroke={pal.ink}
-                strokeWidth={1.15}
+                strokeWidth={1.2}
                 pointerEvents="none"
               />,
             );
@@ -564,27 +744,45 @@ export function FitchStage({
 
         return (
           <g>
-            {ruleElements}
             {headerElements}
             {barElements}
             {rowElements}
           </g>
         );
       },
-    [cells, rules, pal, diagByCell, searchingHole, onCommitCells, onEditCellInline, onSearchHole],
+    [
+      cells,
+      pal,
+      justColX,
+      stageWidth,
+      diagByCell,
+      searchingHole,
+      probedWitness,
+      editingTarget,
+      onStartEditRow,
+      onCommitEditRow,
+      onTogglePlot,
+      onCommitCells,
+      onSearchHole,
+    ],
   );
 
   return (
-    <div className="fitch-stage-wrap">
+    <div ref={wrapRef} className="fitch-stage-wrap">
       <DraggableRenderer
         draggable={draggable}
         state={controlledState}
         onDropState={(next) => {
           if (next.commitReady) {
-            onCommitCells(next.cells);
+            onCommitCells(
+              next.cells.map((c) => ({
+                ...c,
+                math_json: stripIntrinsicIds(c.math_json),
+              })),
+            );
           }
         }}
-        width={STAGE_WIDTH}
+        width={stageWidth}
         height={stageHeight}
       />
     </div>

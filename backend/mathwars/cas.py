@@ -1,4 +1,4 @@
-"""Symbolic algebra and exact rational witness engine over normative MathJSON."""
+"""Symbolic algebra and exact rational witness/counterexample engine over normative MathJSON."""
 
 from __future__ import annotations
 
@@ -117,7 +117,7 @@ def evaluate_algebra_repl(
     x_max: float = 8.0,
     samples: int = 240,
 ) -> dict[str, Any]:
-    """Compute symbolic MathJSON pods, exact rational witness probe, and curve samples."""
+    """Compute symbolic MathJSON pods, exact rational witness/counterexample probe, and curve samples."""
     raw = (expression or "").strip()
     if not raw:
         raise ValueError("Empty expression")
@@ -131,9 +131,9 @@ def evaluate_algebra_repl(
     pods: list[dict[str, Any]] = []
     plot_series: list[dict[str, Any]] = []
     counterexample: dict[str, Any] | None = None
-    status = "undecided"
-    w_pos: dict[str, str] | None = None
-    w_neg: dict[str, str] | None = None
+    verification = "indeterminate"
+    witness: dict[str, str] | None = None
+    counterexample_witness: dict[str, str] | None = None
     suggested_lean_step: str = ""
 
     if op is not None and rhs_s is not None:
@@ -174,10 +174,10 @@ def evaluate_algebra_repl(
                 }
             )
 
-        status, w_pos, w_neg, counterexample = _probe_relation_exact(rel_mj, op, lhs, rhs, free_syms)
+        witness, counterexample_witness, counterexample = _probe_relation_exact(rel_mj, lhs, rhs, free_syms)
 
         if op in ("=", "==") and diff == 0:
-            status = "proved"
+            verification = "verified"
             pods.append(
                 {
                     "title": "Symbolic Identity",
@@ -205,7 +205,7 @@ def evaluate_algebra_repl(
             ce_str = ", ".join(f"{k}={v}" for k, v in counterexample["assignment"].items())
             pods.append(
                 {
-                    "title": f"Countermodel Witness ({'Refuted' if status == 'refuted' else 'Undecidable from Γ'})",
+                    "title": "Counterexample",
                     "math_json": ["NotEqual", counterexample["lhs"], counterexample["rhs"]]
                     if op in ("=", "==")
                     else [_rel_head(op), counterexample["lhs"], counterexample["rhs"]],
@@ -219,8 +219,8 @@ def evaluate_algebra_repl(
 
         x_sym = _ALLOWED_LOCALS["x"]
         plot_var = x_sym if x_sym in free_syms else (free_syms[0] if free_syms else x_sym)
-        plot_series.append(_sample_curve("LHS", lhs, lhs_mj, param_map, plot_var, x_min, x_max, samples, "#38bdf8"))
-        plot_series.append(_sample_curve("RHS", rhs, rhs_mj, param_map, plot_var, x_min, x_max, samples, "#f472b6"))
+        plot_series.append(_sample_curve("LHS", lhs, lhs_mj, param_map, plot_var, x_min, x_max, samples, "#2563eb"))
+        plot_series.append(_sample_curve("RHS", rhs, rhs_mj, param_map, plot_var, x_min, x_max, samples, "#c2410c"))
     else:
         expr = _safe_parse(raw)
         expr_mj = sympy_to_mathjson(expr)
@@ -273,7 +273,7 @@ def evaluate_algebra_repl(
                         "text": str(sols),
                     }
                 )
-            plot_series.append(_sample_curve(raw, expr, expr_mj, param_map, primary, x_min, x_max, samples, "#38bdf8"))
+            plot_series.append(_sample_curve(raw, expr, expr_mj, param_map, primary, x_min, x_max, samples, "#2563eb"))
         else:
             pods.append(
                 {
@@ -294,9 +294,9 @@ def evaluate_algebra_repl(
     return {
         "expression": raw,
         "math_json": expr_to_mathjson(raw),
-        "status": status,
-        "w_pos": w_pos,
-        "w_neg": w_neg,
+        "verification": verification,
+        "witness": witness,
+        "counterexample_witness": counterexample_witness,
         "pods": pods,
         "counterexample": counterexample,
         "suggested_lean_step": suggested_lean_step,
@@ -337,14 +337,13 @@ def _fmt_num(f: Fraction) -> int | float:
 
 def _probe_relation_exact(
     rel_mj: MathJson,
-    op: str,
     lhs: sp.Expr,
     rhs: sp.Expr,
     free_syms: list[sp.Symbol],
-) -> tuple[str, dict[str, str] | None, dict[str, str] | None, dict[str, Any] | None]:
-    """Exact rational domain witness sweep over integer and half-integer points."""
+) -> tuple[dict[str, str] | None, dict[str, str] | None, dict[str, Any] | None]:
+    """Exact rational domain sweep returning `(witness, counterexample_witness, counterexample_detail)`."""
     if not free_syms or len(free_syms) > 3:
-        return "undecided", None, None, None
+        return None, None, None
     grid = (
         Fraction(0),
         Fraction(1),
@@ -389,11 +388,7 @@ def _probe_relation_exact(
         if w_pos is not None and w_neg is not None:
             break
 
-    if w_neg is not None and w_pos is None:
-        return "refuted", w_pos, w_neg, ce_payload
-    if w_neg is not None and w_pos is not None:
-        return "undecidable", w_pos, w_neg, ce_payload
-    return "undecided", w_pos, w_neg, None
+    return w_pos, w_neg, ce_payload
 
 
 def _sample_curve(

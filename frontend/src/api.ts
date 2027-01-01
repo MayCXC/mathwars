@@ -37,6 +37,40 @@ export async function getSequentDag(id: string): Promise<{
   return requestJson(`/api/sequents/${encodeURIComponent(id)}/dag`);
 }
 
+/**
+ * Subscribe to real-time Proof-DAG updates over Server-Sent Events (`/api/sequents/{id}/dag/stream`)
+ * so concurrent `/mcp` agent branches and multi-tab transitions stream live without polling.
+ */
+export function subscribeSequentDag(
+  sequentId: string,
+  onUpdate: (payload: { sequent_id: string; root_state_id: string; nodes: ProofNode[] }) => void,
+): () => void {
+  if (typeof EventSource === "undefined") {
+    return () => {};
+  }
+  const url = `/api/sequents/${encodeURIComponent(sequentId)}/dag/stream`;
+  const es = new EventSource(url, { withCredentials: true });
+  const handler = (ev: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(String(ev.data)) as {
+        sequent_id: string;
+        root_state_id: string;
+        nodes: ProofNode[];
+      };
+      if (parsed.sequent_id === sequentId && Array.isArray(parsed.nodes)) {
+        onUpdate(parsed);
+      }
+    } catch {
+      // Ignore malformed frames
+    }
+  };
+  es.addEventListener("dag", handler);
+  return () => {
+    es.removeEventListener("dag", handler);
+    es.close();
+  };
+}
+
 export async function stepDag(params: {
   sequentId: string;
   parentStateId: string;
@@ -98,12 +132,15 @@ export async function voteSolution(
 }
 
 export async function generateSequent(topicPrompt: string): Promise<SequentSummary> {
-  const res = await requestJson<{ sequent: SequentSummary }>(
+  const res = await requestJson<{ published_sequent: SequentSummary | null }>(
     "/api/ai/generate-sequent",
     {
       method: "POST",
       body: JSON.stringify({ topic_prompt: topicPrompt }),
     },
   );
-  return res.sequent;
+  if (!res.published_sequent) {
+    throw new Error("Generated sequent did not pass Lean 4 reference-proof verification.");
+  }
+  return res.published_sequent;
 }

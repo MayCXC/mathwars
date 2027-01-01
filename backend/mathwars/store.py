@@ -50,6 +50,7 @@ class MathWarsStore:
         self.embedding_dim = int(embedding_dim)
         self.lsh = SimHashLSH(dim=self.embedding_dim, rows=16, bits=6, seed=20261231)
         self._lock = threading.RLock()
+        self._dag_seq: dict[str, int] = {}
         self._collection_prefix = collection_prefix
 
         self._conn: sqlite3.Connection | None = None
@@ -233,10 +234,18 @@ class MathWarsStore:
         }
         return self.upsert_proof_node(node)
 
+    def _normalize_loaded_node(self, payload: dict[str, Any]) -> dict[str, Any]:
+        sheet_raw = payload.get("sheet")
+        if isinstance(sheet_raw, dict) and "verification_summary" not in sheet_raw:
+            from .sheet import Sheet
+
+            payload = {**payload, "sheet": Sheet.from_dict(sheet_raw).to_dict()}
+        return payload
+
     def get_proof_node(self, state_id: str) -> dict[str, Any] | None:
         if self.backend == "firestore":
             doc = self._fs_col("proof_nodes").document(state_id).get()
-            return doc.to_dict() if doc.exists else None
+            return self._normalize_loaded_node(doc.to_dict()) if doc.exists else None
         assert self._conn is not None
         row = self._conn.execute(
             "SELECT visits, value_sum, children_json, payload_json, created_at FROM proof_nodes WHERE state_id = ?",
@@ -249,11 +258,14 @@ class MathWarsStore:
         payload["value_sum"] = round(float(row["value_sum"]), 4)
         payload["children_ids"] = json.loads(row["children_json"])
         payload["created_at"] = float(row["created_at"])
-        return payload
+        return self._normalize_loaded_node(payload)
 
     def list_proof_nodes(self, sequent_id: str) -> list[dict[str, Any]]:
         if self.backend == "firestore":
-            docs = [d.to_dict() for d in self._fs_col("proof_nodes").where("sequent_id", "==", sequent_id).stream()]
+            docs = [
+                self._normalize_loaded_node(d.to_dict())
+                for d in self._fs_col("proof_nodes").where("sequent_id", "==", sequent_id).stream()
+            ]
             docs.sort(key=lambda x: float(x.get("created_at", 0.0)))
             return docs
         assert self._conn is not None
@@ -269,7 +281,7 @@ class MathWarsStore:
             p["value_sum"] = round(float(r["value_sum"]), 4)
             p["children_ids"] = json.loads(r["children_json"])
             p["created_at"] = float(r["created_at"])
-            out.append(p)
+            out.append(self._normalize_loaded_node(p))
         return out
 
     def upsert_proof_node(self, node: dict[str, Any]) -> dict[str, Any]:
@@ -303,6 +315,8 @@ class MathWarsStore:
                     self._fs_col("proof_nodes").document(str(parent_id)).update(
                         {"children_ids": fs.ArrayUnion([state_id])}
                     )
+                seq_key = str(node["sequent_id"])
+                self._dag_seq[seq_key] = self._dag_seq.get(seq_key, 0) + 1
                 return self.get_proof_node(state_id) or node
 
             assert self._conn is not None
@@ -350,9 +364,14 @@ class MathWarsStore:
                             (json.dumps(cids), str(parent_id)),
                         )
             self._conn.commit()
+            seq_key = str(node["sequent_id"])
+            self._dag_seq[seq_key] = self._dag_seq.get(seq_key, 0) + 1
             res = self.get_proof_node(state_id)
             assert res is not None
             return res
+
+    def get_dag_revision(self, sequent_id: str) -> int:
+        return self._dag_seq.get(sequent_id, 0)
 
     def backprop_proof_node(self, state_id: str, *, value: float) -> None:
         """Commutative additive semilattice update `(visits += 1, value_sum += value)` up `parent_id`."""
@@ -763,7 +782,7 @@ class MathWarsStore:
                 )
                 for c in sheet_obj.cells:
                     if c.role in ("claim", "calc", "goal"):
-                        c.status = "proved"
+                        c.verification = "verified"
                 vec, src = embed_fn(
                     lean_body=seed.lean_body,
                     fitch_summary=seed.commentary,

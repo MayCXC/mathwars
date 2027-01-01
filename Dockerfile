@@ -1,8 +1,8 @@
 # Stage 1: TypeScript / React + Dragology + KaTeX static bundle
 FROM node:22-slim AS web_builder
 WORKDIR /app/frontend
-COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm install --no-audit --no-fund
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 

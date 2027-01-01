@@ -19,11 +19,10 @@ export interface MathLayoutCtx {
   linkInkColor: string;
   highlightedIds: Set<string>;
   draggedId: string | null;
-  getDragSpec?: (nodeId: string, path: number[], node: MathJson) => (() => DragSpecBrand) | undefined;
+  getDragSpec?: (nodeId: string, path: number[], rawNode: MathJson) => (() => DragSpecBrand) | undefined;
   rootConnectiveAction?: (() => void) | null;
 }
 
-// Sub-pixel glyph measurement cache using OffscreenCanvas / HTMLCanvasElement
 let _measureCtx: CanvasRenderingContext2D | null = null;
 const _metricCache = new Map<string, { w: number; asc: number; desc: number }>();
 
@@ -127,8 +126,8 @@ function isSingleItalicVar(sym: string): boolean {
 }
 
 /**
- * Recursive TeX baseline box layout producing Dragology-tracked `<g id={nodeId} transform={translate(x, y)}>`
- * nodes for arbitrarily nested 2D fractions, exponents, quantifiers, and logical connectives.
+ * Recursive TeX baseline box layout (`graspable-math.tsx` `{ w, asc, desc, draw }` idiom)
+ * producing Dragology-tracked `<g id={nodeId} transform={translate(x, y)}>` layers.
  */
 export function layoutMathBox(
   rawNode: MathJson,
@@ -137,10 +136,10 @@ export function layoutMathBox(
   parentPrec = 0,
 ): MathBox {
   const u = unwrapMathJson(rawNode);
-  const nodeId = makeNodeId(ctx.cellId, path);
+  const nodeId = makeNodeId(ctx.cellId, path, rawNode);
   const fs = ctx.fontSize;
   const isTarget = ctx.highlightedIds.has(nodeId);
-  const dragFn = ctx.getDragSpec?.(nodeId, path, u);
+  const dragFn = ctx.getDragSpec?.(nodeId, path, rawNode);
 
   const wrapGroup = (
     innerW: number,
@@ -173,7 +172,6 @@ export function layoutMathBox(
     ),
   });
 
-  // 1. Numeric literal
   if (typeof u === "number") {
     const label = u < 0 ? `−${Math.abs(u)}` : String(u);
     const m = measureGlyph(label, fs, false);
@@ -192,7 +190,6 @@ export function layoutMathBox(
     ]);
   }
 
-  // 2. Symbol / Variable / Constant
   if (typeof u === "string") {
     const mapped = CONST_GLYPH[u] ?? u;
     const italic = !(u in CONST_GLYPH) && isSingleItalicVar(mapped);
@@ -262,14 +259,13 @@ export function layoutMathBox(
     };
   };
 
-  // 3. 2D Fraction (`Divide` / `Rational`)
   if ((head === "Divide" || head === "Rational") && args.length === 2) {
     const childCtx = { ...ctx, fontSize: fs * 0.92 };
     const top = layoutMathBox(args[0], [...path, 1], childCtx, 0);
     const bot = layoutMathBox(args[1], [...path, 2], childCtx, 0);
     const overhang = fs * 0.22;
     const barW = Math.max(top.w, bot.w) + 2 * overhang;
-    const barY = -fs * 0.28; // TeX math axis
+    const barY = -fs * 0.28;
     const gap = fs * 0.18;
     const topY = barY - gap - top.desc;
     const botY = barY + gap + bot.asc;
@@ -291,11 +287,7 @@ export function layoutMathBox(
     ]);
   }
 
-  // 4. Superscript (`Power`), plus rendering `Multiply(z, z)` cleanly as `z²` when identical atom!
-  if (
-    head === "Power" &&
-    args.length === 2
-  ) {
+  if (head === "Power" && args.length === 2) {
     const base = layoutMathBox(args[0], [...path, 1], ctx, 80);
     const scriptCtx = { ...ctx, fontSize: fs * 0.7 };
     const exp = layoutMathBox(args[1], [...path, 2], scriptCtx, 0);
@@ -310,7 +302,6 @@ export function layoutMathBox(
     );
   }
 
-  // 5. Radical (`Sqrt`)
   if (head === "Sqrt" && args.length === 1) {
     const inner = layoutMathBox(args[0], [...path, 1], ctx, 0);
     const radW = fs * 0.58;
@@ -330,7 +321,6 @@ export function layoutMathBox(
     ]);
   }
 
-  // 6. Prefix Unary (`Negate`, `Not`)
   if ((head === "Negate" || head === "Not") && args.length === 1) {
     const glyph = head === "Negate" ? "−" : "¬";
     const clickableRoot = path.length === 0 && head === "Not" && !!ctx.rootConnectiveAction;
@@ -354,17 +344,17 @@ export function layoutMathBox(
           }
           style={clickableRoot ? { cursor: "pointer" } : undefined}
         >
-          {clickableRoot && (
-            <rect
-              x={-3}
-              y={-gm.asc}
-              width={gm.w + 6}
-              height={gm.asc + gm.desc}
-              rx={3}
-              fill={ctx.linkWashColor}
-            />
-          )}
+          <rect
+            dragologyKey="op-bg"
+            x={-3}
+            y={-gm.asc}
+            width={gm.w + 6}
+            height={gm.asc + gm.desc}
+            rx={3}
+            fill={clickableRoot ? ctx.linkWashColor : "transparent"}
+          />
           <text
+            dragologyKey="op-txt"
             x={0}
             y={0}
             fontSize={fs}
@@ -379,9 +369,9 @@ export function layoutMathBox(
     );
   }
 
-  // 7. Quantifiers (`ForAll`, `Exists`)
   if ((head === "ForAll" || head === "Exists") && args.length === 2) {
     const qGlyph = head === "ForAll" ? "∀" : "∃";
+    const clickableRoot = path.length === 0 && head === "ForAll" && !!ctx.rootConnectiveAction;
     const qm = measureGlyph(qGlyph, fs, false);
     const binder = layoutMathBox(args[0], [...path, 1], ctx, 0);
     const cm = measureGlyph(", ", fs, false);
@@ -394,17 +384,38 @@ export function layoutMathBox(
     const desc = Math.max(qm.desc, binder.desc, body.desc);
     return withOptionalParens(
       wrapGroup(totalW, asc, desc, () => [
-        <text
+        <g
           dragologyKey="q"
-          x={0}
-          y={0}
-          fontSize={fs}
-          fontFamily='"STIX Two Math", serif'
-          fill={ctx.inkColor}
-          pointerEvents="none"
+          onClick={
+            clickableRoot
+              ? (e) => {
+                  e.stopPropagation();
+                  ctx.rootConnectiveAction?.();
+                }
+              : undefined
+          }
+          style={clickableRoot ? { cursor: "pointer" } : undefined}
         >
-          {qGlyph}
-        </text>,
+          <rect
+            dragologyKey="q-bg"
+            x={-3}
+            y={-qm.asc}
+            width={qm.w + 6}
+            height={qm.asc + qm.desc}
+            rx={3}
+            fill={clickableRoot ? ctx.linkWashColor : "transparent"}
+          />
+          <text
+            dragologyKey="q-txt"
+            x={0}
+            y={0}
+            fontSize={fs}
+            fontFamily='"STIX Two Math", serif'
+            fill={clickableRoot ? ctx.linkInkColor : ctx.inkColor}
+          >
+            {qGlyph}
+          </text>
+        </g>,
         binder.draw(x1, 0),
         <text
           dragologyKey="c"
@@ -422,7 +433,6 @@ export function layoutMathBox(
     );
   }
 
-  // 8. Tuple of binders
   if (head === "Tuple") {
     const kids = args.map((a, idx) => layoutMathBox(a, [...path, idx + 1], ctx, 0));
     const sep = fs * 0.45;
@@ -438,9 +448,7 @@ export function layoutMathBox(
     return wrapGroup(totalW, asc, desc, () => kids.map((k, idx) => k.draw(xs[idx], 0)));
   }
 
-  // 9. Binary / Variadic Infix (`Add`, `Subtract`, `Multiply`, `Implies`, `And`, `Or`, `LessEqual`, `Equal`, ...)
   if (head in INFIX_GLYPH && args.length >= 2) {
-    // Visual polish: render `a * a` (`Multiply(x, x)` where both factors are identical single variables) as `a²` while keeping drag handle!
     if (
       head === "Multiply" &&
       args.length === 2 &&
@@ -470,7 +478,6 @@ export function layoutMathBox(
     }
 
     const opGlyph = INFIX_GLYPH[head];
-    // Implicit juxtaposition for clean algebra (`2ab` instead of `2 · a · b`) when unambiguous
     const useImplicitMul =
       head === "Multiply" &&
       args.every((a) => {
@@ -502,7 +509,6 @@ export function layoutMathBox(
     const opXs: number[] = [];
     kids.forEach((k, idx) => {
       if (idx > 0) {
-        // Only omit `·` between number->var, var->var, or factor->parens (never number->number!)
         const prevU = unwrapMathJson(args[idx - 1]);
         const curU = unwrapMathJson(args[idx]);
         const omitDot =
@@ -542,17 +548,17 @@ export function layoutMathBox(
               }
               style={clickableRoot ? { cursor: "pointer" } : undefined}
             >
-              {clickableRoot && (
-                <rect
-                  x={-3}
-                  y={-opM.asc}
-                  width={opM.w + 6}
-                  height={opM.asc + opM.desc}
-                  rx={3}
-                  fill={ctx.linkWashColor}
-                />
-              )}
+              <rect
+                dragologyKey="op-bg"
+                x={-3}
+                y={-opM.asc}
+                width={opM.w + 6}
+                height={opM.asc + opM.desc}
+                rx={3}
+                fill={clickableRoot ? ctx.linkWashColor : "transparent"}
+              />
               <text
+                dragologyKey="op-txt"
                 x={0}
                 y={0}
                 fontSize={fs}
@@ -572,7 +578,6 @@ export function layoutMathBox(
     return withOptionalParens(core);
   }
 
-  // 10. Function application `f(x)` / `MathWars.sumTo n`
   const headLabel = CONST_GLYPH[head] ?? head;
   const hm = measureGlyph(headLabel, fs, false);
   const argBoxes = args.map((a, idx) => layoutMathBox(a, [...path, idx + 1], ctx, 95));

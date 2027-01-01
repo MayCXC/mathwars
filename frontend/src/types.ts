@@ -12,7 +12,8 @@ export type MathJson =
       sourceOffsets?: [number, number];
     };
 
-export type JudgmentStatus = "proved" | "refuted" | "undecided" | "undecidable";
+/** Hazel Deriver (Zhong & Omar 2025, arXiv:2506.10781 §III-B) 3-state proof verification status. */
+export type VerificationStatus = "verified" | "indeterminate" | "erroneous";
 export type CellRole = "domain" | "hypothesis" | "let" | "claim" | "calc" | "goal";
 
 export interface DomainSpec {
@@ -34,14 +35,19 @@ export interface SheetCell {
   rule: string;
   refs: string[];
   tactic: string;
-  plotted?: boolean;
+  plotted: boolean;
+  plot_color: string;
   domain: DomainSpec | null;
-  status: JudgmentStatus;
-  status_label: string;
-  w_pos: Record<string, string> | null;
-  w_neg: Record<string, string> | null;
+  verification: VerificationStatus;
+  verification_label: string;
+  witness: Record<string, string> | null;
+  counterexample: Record<string, string> | null;
+  vacuous_hypotheses: boolean;
   scope_error: string;
+  diagnostic: string;
   reflection_note: string;
+  /** Transient client-only Dragology provenance id for `dragologyEmergeFrom`. */
+  emergeFromId?: string;
 }
 
 export interface TheoryRule {
@@ -57,11 +63,12 @@ export interface TheoryRule {
 
 export interface PlotSeriesSpec {
   cell_id: string;
+  role: CellRole;
   label: string;
   color: string;
   math_json: MathJson;
-  w_neg: Record<string, string> | null;
-  w_pos: Record<string, string> | null;
+  counterexample: Record<string, string> | null;
+  witness: Record<string, string> | null;
 }
 
 export interface SheetData {
@@ -79,7 +86,8 @@ export interface SheetData {
     series: PlotSeriesSpec[];
   };
   rules: TheoryRule[];
-  status_summary: Record<JudgmentStatus, number>;
+  verification_summary: Record<VerificationStatus, number>;
+  counterexample_count: number;
   last_op: unknown[];
   reflection_log: string;
 }
@@ -156,18 +164,21 @@ export interface SequentDetail extends SequentSummary {
 
 export interface RankedSolution {
   id: string;
-  sequent_id: string;
-  canonical_hash: string;
   author_label: string;
   solver_count: number;
   lean_body: string;
   sheet?: SheetData;
   commentary: string;
-  clear_score: number;
-  clever_score: number;
-  combined_score: number;
-  clear_votes: number;
-  clever_votes: number;
+  matched_ratings: {
+    clear: number;
+    clever: number;
+    mmr_score: number;
+  };
+  raw_votes: {
+    clear: number;
+    clever: number;
+  };
+  viewer_votes: Record<string, number>;
   metrics: {
     step_count: number;
     token_count: number;
@@ -180,7 +191,7 @@ export interface RankedSolution {
 export interface SolutionsResponse {
   sequent_id: string;
   unlocked: boolean;
-  axis: string;
-  ranking_engine: string;
+  axis?: string;
+  ranking_engine?: string;
   solutions: RankedSolution[];
 }

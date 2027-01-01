@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import json
 import mimetypes
 import re
 import time
@@ -13,7 +15,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -299,6 +301,47 @@ def create_app(
             "nodes": nodes,
         }
 
+    @app.get("/api/sequents/{sequent_id}/dag/stream")
+    async def stream_sequent_dag(sequent_id: str, request: Request) -> StreamingResponse:
+        seq = mw_store.get_sequent(sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {sequent_id!r}")
+        root = mw_store.ensure_root_proof_node(seq)
+
+        async def _events():
+            last_fp = ""
+            ticks = 0
+            # Bound stream lifetime cleanly to 180s; EventSource reconnects automatically
+            while ticks < 120:
+                if await request.is_disconnected():
+                    break
+                nodes = await asyncio.to_thread(mw_store.list_proof_nodes, sequent_id)
+                fp = f"{len(nodes)}:{nodes[-1]['state_id'] if nodes else ''}:{sum(int(n.get('visits', 0)) for n in nodes)}"
+                if fp != last_fp:
+                    last_fp = fp
+                    payload = json.dumps(
+                        {
+                            "sequent_id": sequent_id,
+                            "root_state_id": root["state_id"],
+                            "nodes": nodes,
+                        },
+                        separators=(",", ":"),
+                    )
+                    yield f"id: {fp}\nevent: dag\ndata: {payload}\n\n"
+                else:
+                    yield ": keepalive\n\n"
+                ticks += 1
+                await asyncio.sleep(1.5)
+
+        return StreamingResponse(
+            _events(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.get("/api/dag/{state_id}")
     def get_dag_node(state_id: str) -> dict[str, Any]:
         node = mw_store.get_proof_node(state_id)
@@ -473,7 +516,7 @@ def create_app(
             line_to_fitch_id=line_map,
             allow_sorry=req.allow_sorry,
         )
-        err_ids = {d.fitch_line_id for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
+        err_msgs = {d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
         full_ver = ver.verified
         if not full_ver and ver.kernel_available and req.allow_sorry:
             strict = mw_verifier.verify(
@@ -486,7 +529,13 @@ def create_app(
             if strict.verified:
                 ver = strict
                 full_ver = True
-        mark_sheet_kernel_verified(sheet, error_fitch_ids=err_ids, full_verified=full_ver)
+                err_msgs = {}
+        mark_sheet_kernel_verified(
+            sheet,
+            error_fitch_ids=set(err_msgs.keys()),
+            error_messages=err_msgs,
+            full_verified=full_ver,
+        )
         if req.state_id:
             existing_node = mw_store.get_proof_node(req.state_id)
             if existing_node is not None:
@@ -524,8 +573,13 @@ def create_app(
             line_to_fitch_id=line_map,
             allow_sorry=False,
         )
-        err_ids = {d.fitch_line_id for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
-        mark_sheet_kernel_verified(sheet, error_fitch_ids=err_ids, full_verified=ver.verified)
+        err_msgs = {d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
+        mark_sheet_kernel_verified(
+            sheet,
+            error_fitch_ids=set(err_msgs.keys()),
+            error_messages=err_msgs,
+            full_verified=ver.verified,
+        )
         if not ver.verified:
             return {
                 "accepted": False,
@@ -797,7 +851,7 @@ def create_app(
             return {
                 "interaction_id": req.previous_interaction_id,
                 "model": "dag-reducer",
-                "reply": f"Applied `{user_msg}` -> Proof-DAG state `{final_sid[:8]}` ({out.get('status_summary')}).",
+                "reply": f"Applied `{user_msg}` -> Proof-DAG state `{final_sid[:8]}` ({out.get('verification_summary')}).",
                 "tool_traces": [
                     {
                         "tool": "step_proof_dag",

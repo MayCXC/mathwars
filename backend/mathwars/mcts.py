@@ -46,7 +46,6 @@ def select_best_leaf(nodes: dict[str, dict[str, Any]], root_id: str) -> dict[str
         child_ids = [cid for cid in (cur.get("children_ids") or ()) if cid in nodes and cid not in visited]
         if not child_ids:
             return cur
-        # Allow widening at nodes with fewer than 3 explored children
         if len(child_ids) < 3 and cur.get("visits", 0) <= len(child_ids) + 1:
             return cur
         parent_v = max(1, int(cur.get("visits", 1)))
@@ -67,11 +66,15 @@ def default_offline_candidate_ops(sheet: Sheet) -> list[tuple[list[Any], float]]
     """Deterministic structural & algebraic candidate ops when Gemini is offline."""
     ops: list[tuple[list[Any], float]] = []
     for c in sheet.cells:
-        if c.status == "refuted":
+        if c.counterexample is not None and c.witness is None:
             ops.append((["@negate", c.id], 0.85))
     open_goal = next((c for c in reversed(sheet.cells) if c.role == "goal" and c.rule == "?"), None)
     if open_goal is not None:
-        for rule_name, tac, prio in (("Omega", "omega", 0.65), ("Decide", "decide", 0.45), ("Assumption", "assumption", 0.40)):
+        for rule_name, tac, prio in (
+            ("Omega", "omega", 0.65),
+            ("Decide", "decide", 0.45),
+            ("Assumption", "assumption", 0.40),
+        ):
             ops.append((["@edit", open_goal.id, {"rule": rule_name, "tactic": tac}], prio))
         return ops[:4]
     ops.extend(
@@ -166,19 +169,20 @@ def run_mcts_search(
             except Exception:
                 continue
 
-            status_counts = child_sheet.to_dict()["status_summary"]
-            if op[0] == "@add" and (
-                status_counts.get("refuted", 0) > 0 or status_counts.get("undecidable", 0) > 0
-            ):
-                bad_cell = next(
-                    (c for c in reversed(child_sheet.cells) if c.status in ("refuted", "undecidable")), None
-                )
+            bad_cell = next(
+                (
+                    c
+                    for c in reversed(child_sheet.cells)
+                    if c.role in ("claim", "calc", "goal") and (c.counterexample is not None or c.vacuous_hypotheses)
+                ),
+                None,
+            )
+            if op[0] == "@add" and bad_cell is not None:
                 pruned_by_witness.append(
                     {
                         "op": op,
-                        "status": bad_cell.status if bad_cell else "refuted",
-                        "w_pos": bad_cell.w_pos if bad_cell else None,
-                        "w_neg": bad_cell.w_neg if bad_cell else None,
+                        "counterexample": bad_cell.counterexample,
+                        "witness": bad_cell.witness,
                     }
                 )
                 continue
@@ -191,17 +195,20 @@ def run_mcts_search(
                 line_to_fitch_id=compiled.line_to_fitch_id,
                 allow_sorry=False,
             )
-            err_ids = {d.fitch_line_id for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
-            mark_sheet_kernel_verified(child_sheet, error_fitch_ids=err_ids, full_verified=ver.verified)
+            err_msgs = {
+                d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id
+            }
+            mark_sheet_kernel_verified(
+                child_sheet,
+                error_fitch_ids=set(err_msgs.keys()),
+                error_messages=err_msgs,
+                full_verified=ver.verified,
+            )
 
             if ver.verified:
                 val = 1.0
             elif not ver.kernel_available:
-                val = (
-                    0.6
-                    if status_counts.get("refuted", 0) == 0 and status_counts.get("undecidable", 0) == 0
-                    else 0.1
-                )
+                val = 0.6 if bad_cell is None else 0.1
             elif any(d.severity == "error" and "unsolved goals" not in d.message for d in ver.diagnostics):
                 val = 0.15
             elif gemini is not None and gemini.configured:

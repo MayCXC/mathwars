@@ -150,7 +150,7 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     sub = r_sub.json()
     assert sub["accepted"] is True
     assert sub["solver_count"] >= 2
-    assert sub["sheet"]["status_summary"]["proved"] >= 1
+    assert sub["sheet"]["verification_summary"]["verified"] >= 1
 
     # 7. Solutions are now UNLOCKED and ranked by RACE+RM3+MMR on Clear / Clever axes
     r_gal = client.get(f"/api/sequents/{seq_id}/solutions?axis=clear&mmr_lambda=0.7")
@@ -186,9 +186,24 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
             "op": [
                 "@sheet",
                 [
-                    {"id": "a1", "depth": 1, "role": "hypothesis", "label": "hnq", "formula": "¬Q", "rule": "Hypothesis"},
+                    {
+                        "id": "a1",
+                        "depth": 1,
+                        "role": "hypothesis",
+                        "label": "hnq",
+                        "formula": "¬Q",
+                        "rule": "Hypothesis",
+                    },
                     {"id": "a2", "depth": 2, "role": "hypothesis", "label": "hp", "formula": "P", "rule": "Hypothesis"},
-                    {"id": "c1", "depth": 2, "role": "claim", "label": "hq", "formula": "Q", "rule": "→E", "refs": ["hpq", "hp"]},
+                    {
+                        "id": "c1",
+                        "depth": 2,
+                        "role": "claim",
+                        "label": "hq",
+                        "formula": "Q",
+                        "rule": "→E",
+                        "refs": ["hpq", "hp"],
+                    },
                     {"id": "g1", "depth": 2, "role": "goal", "formula": "False", "rule": "¬E", "refs": ["hnq", "hq"]},
                 ],
             ],

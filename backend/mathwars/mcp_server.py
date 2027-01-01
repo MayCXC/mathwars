@@ -6,8 +6,8 @@ per-solver memory store:
 - `@mcp.tool()`    : `list_sequents`, `get_sequent`, `step_proof_dag`, `search_proof_mcts`,
                      `explore_algebra`, `check_proof`, `submit_solution`, `get_solutions`,
                      `vote_solution`, `save_memory`, `recall_memory`
-- `@mcp.prompt()`  : `fitch_guided_derivation`, `belnap_countermodel_audit`,
-                     `explanaria_algebra_probe`, `clear_vs_clever_critique`
+- `@mcp.prompt()`  : `fitch_guided_derivation`, `countermodel_witness_audit`,
+                     `algebra_identity_probe`, `clear_vs_clever_critique`
 - `@mcp.resource()`: `mathwars://sequents`, `mathwars://sequents/{sequent_id}/dag`,
                      `mathwars://solvers/{solver_id}/memories`, `mathwars://spec/homoiconic-ops`
 """
@@ -41,8 +41,9 @@ HOMOICONIC_OPS_SPEC = """MathWars Proof-DAG Operations & MathJSON Reference:
 - (@add let "<formula>" Let "rfl")                : Add a defined term row
 - (@subproof "<hypothesis_prop>" <depth>)         : Open a Fitch 1952 subordinate proof bar `|`
 - (@indent <cell_id> <+1|-1>)                     : Move row deeper or shallower across vertical bars
+- (@plot <cell_id> [true|false])                  : Toggle Desmos/Rich-Probe figure projection for a row
 - (@domain <var> <lo> <hi> <num_items>)           : Update flagged variable domain interval
-- (@negate <cell_id>)                             : Negate a Refuted row (refuses on Undecidable rows)
+- (@negate <cell_id>)                             : Negate a universally counterexampled row
 - (@lean "<tactic_script>")                       : Replace derivation with a Lean 4 tactic script
 - (@fitch "<fitch_lines>")                        : Parse canonical Fitch text into the Proof-DAG
 """
@@ -149,8 +150,8 @@ MCP_PROMPTS_META: list[dict[str, str]] = [
     },
     {
         "name": "countermodel_witness_audit",
-        "title": "Countermodel & Scope Independence Audit",
-        "description": "Audit Refuted and Undecidable rows using exact rational witnesses.",
+        "title": "Counterexample & Hypothesis Audit",
+        "description": "Audit domain counterexamples and hypothesis satisfaction sets in exact rational arithmetic.",
     },
     {
         "name": "algebra_identity_probe",
@@ -233,7 +234,7 @@ def render_mcp_prompt(
         node = store.ensure_root_proof_node(seq)
     sheet = node["sheet"]
     fitch_txt = sheet.get("fitch_text", "")
-    status_sum = sheet.get("status_summary", {})
+    ver_sum = sheet.get("verification_summary", {})
     lean_body = node.get("lean_body", "")
 
     if prompt_name == "fitch_guided_derivation":
@@ -246,12 +247,12 @@ def render_mcp_prompt(
         )
     if prompt_name == "countermodel_witness_audit":
         return (
-            f"Audit Sequent `{seq['title']}` (`{seq['theorem_signature']}`) for countermodel witnesses "
-            f"(current summary: {status_sum}).\n"
+            f"Audit Sequent `{seq['title']}` (`{seq['theorem_signature']}`) for domain counterexamples "
+            f"(current verification summary: {ver_sum}).\n"
             f"Sheet:\n```\n{fitch_txt}\n```\n"
-            "Use `explore_algebra` to test candidate inequalities for Refuted vs Undecidable "
-            "witnesses, explain whether `@negate` or strengthening an enclosing hypothesis applies, "
-            "and save reusable countermodels via `save_memory`."
+            "Use `explore_algebra` to test candidate inequalities for exact rational counterexamples, "
+            "explain whether `@negate`, opening a `¬I` subordinate proof, or strengthening an enclosing hypothesis applies, "
+            "and save reusable counterexamples via `save_memory`."
         )
     if prompt_name == "algebra_identity_probe":
         target_expr = (
@@ -304,7 +305,7 @@ def execute_dag_step(
             line_to_fitch_id=compiled.line_to_fitch_id,
             allow_sorry=True,
         )
-        err_ids = {d.fitch_line_id for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
+        err_msgs = {d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
         full_ver = ver.verified
         if not full_ver and ver.kernel_available:
             strict_ver = verifier.verify(
@@ -317,7 +318,13 @@ def execute_dag_step(
             if strict_ver.verified:
                 ver = strict_ver
                 full_ver = True
-        mark_sheet_kernel_verified(child_sheet, error_fitch_ids=err_ids, full_verified=full_ver)
+                err_msgs = {}
+        mark_sheet_kernel_verified(
+            child_sheet,
+            error_fitch_ids=set(err_msgs.keys()),
+            error_messages=err_msgs,
+            full_verified=full_ver,
+        )
         ver_dict = ver.to_dict()
 
     return store.upsert_proof_node(
@@ -356,9 +363,9 @@ def execute_agent_tool(
         compact = {
             "expression": res["expression"],
             "math_json": res["math_json"],
-            "status": res["status"],
-            "w_pos": res["w_pos"],
-            "w_neg": res["w_neg"],
+            "verification": res["verification"],
+            "witness": res["witness"],
+            "counterexample_witness": res["counterexample_witness"],
             "pods": [{"title": p["title"], "text": p["text"], "math_json": p["math_json"]} for p in res["pods"]],
             "suggested_lean_step": res["suggested_lean_step"],
         }
@@ -380,7 +387,7 @@ def execute_agent_tool(
         return {
             "state_id": node["state_id"],
             "lean_body": node["lean_body"],
-            "status_summary": node["sheet"]["status_summary"],
+            "verification_summary": node["sheet"]["verification_summary"],
             "reflection_log": node["sheet"].get("reflection_log", ""),
             "verification": node.get("verification"),
         }, node["state_id"]
@@ -416,7 +423,7 @@ def execute_agent_tool(
         )
         return {
             "explored_state_ids": res["explored_state_ids"],
-            "pruned_by_4vl": res["pruned_by_4vl"],
+            "pruned_by_witness": res["pruned_by_witness"],
             "winning_state_id": res["winning_state_id"],
             "total_dag_nodes": res["total_dag_nodes"],
         }, new_sid
