@@ -1277,6 +1277,148 @@ export function computeDragMovesForSubformula(
     }
   }
 
+  // C. Closed Subordinate Proof Generalization ("Eat Itself" directly on FitchStage):
+  // Dragging the conclusion `B` (or `L = R`) of a closed, non-refuted, non-erroneous subordinate bar
+  // `[assume h : A ... B]` or `[u] ... L(u) = R(u)` exports `A → B` / `∀ u, L(u) = R(u)` to enclosing scope `depth - 1`.
+  if (
+    !isCellOpenHole(srcCell) &&
+    sourceOcc.path.length === 0 &&
+    srcCell.depth >= 1 &&
+    srcCell.hole_kind !== "error_hole" &&
+    srcCell.lattice !== "refuted"
+  ) {
+    const barDepth = srcCell.depth;
+    let barStart = sourceOcc.cellIdx;
+    while (barStart > 0 && cells[barStart - 1].depth >= barDepth) {
+      barStart -= 1;
+    }
+    let barEnd = sourceOcc.cellIdx + 1;
+    while (barEnd < cells.length && cells[barEnd].depth >= barDepth) {
+      barEnd += 1;
+    }
+    const isLastBodyInClosedBar =
+      barEnd < cells.length &&
+      cells[barEnd].depth < barDepth &&
+      !cells
+        .slice(sourceOcc.cellIdx + 1, barEnd)
+        .some((c) => c.depth === barDepth && ["claim", "calc", "goal"].includes(c.role));
+
+    if (isLastBodyInClosedBar) {
+      const barHyps = cells
+        .slice(barStart, barEnd)
+        .filter((c) => c.depth === barDepth && c.role === "hypothesis");
+      const barWildcards = new Set(
+        cells
+          .slice(barStart, barEnd)
+          .filter((c) => c.depth === barDepth && c.role === "domain" && c.domain?.var)
+          .map((c) => c.domain!.var),
+      );
+      const enclosingDepth = barDepth - 1;
+
+      for (const dst of allOccs) {
+        if (dst.cellIdx < barEnd) continue;
+        // Enclosing bar `depth - 1` must remain open from `barEnd` to `dst.cellIdx`
+        let minBetween = Infinity;
+        for (let k = barEnd; k <= dst.cellIdx; k++) {
+          minBetween = Math.min(minBetween, cells[k].depth);
+        }
+        if (minBetween < enclosingDepth) continue;
+
+        const dstCell = cells[dst.cellIdx];
+        const dstRootU = unwrapMathJson(dstCell.math_json);
+
+        // 1. Implication Introduction (`→I`): drag conclusion `B` of `[h : A ... B]` onto open goal `⊢ A → B`
+        if (
+          barHyps.length === 1 &&
+          isCellOpenHole(dstCell) &&
+          dst.path.length === 0 &&
+          Array.isArray(dstRootU) &&
+          unwrapMathJson(dstRootU[0]) === "Implies" &&
+          dstRootU.length === 3 &&
+          mathJsonEquals(unwrapMathJson(barHyps[0].math_json), dstRootU[1]) &&
+          mathJsonEquals(srcRootU, dstRootU[2])
+        ) {
+          const hypRef = barHyps[0].label || `${barStart + 1}`;
+          const closedImp: SheetCell = {
+            ...dstCell,
+            rule: "→I",
+            refs: [hypRef, srcRef],
+            tactic: `intro ${hypRef}; exact ${srcRef}`,
+          };
+          moves.push({
+            mode: "target",
+            targetNodeId: dst.nodeId,
+            nextCells: cells.map((c, i) => (i === dst.cellIdx ? closedImp : c)),
+            description: `→I (${hypRef}–${srcRef})`,
+          });
+        }
+
+        // 2. Generalized Modus Ponens: drag conclusion `B` of closed `[h : A ... B]` onto matching `hp : A`
+        if (
+          barHyps.length === 1 &&
+          !isCellOpenHole(dstCell) &&
+          dst.path.length === 0 &&
+          mathJsonEquals(unwrapMathJson(barHyps[0].math_json), dstRootU)
+        ) {
+          const hypRef = barHyps[0].label || `${barStart + 1}`;
+          const dstRef = dstCell.label || `${dst.cellIdx + 1}`;
+          const insertAt = dst.cellIdx + 1;
+          const newId = deterministicCellId("c", cells, `submp_${srcCell.id}_${dstCell.id}`);
+          const applied = makeSyntheticCell({
+            id: newId,
+            depth: dstCell.depth,
+            role: "claim",
+            label: nextStepLabel(cells),
+            mathJson: srcCell.math_json,
+            rule: "→E",
+            refs: [hypRef, srcRef, dstRef],
+            tactic: "assumption",
+            emergeFromId: `row-${srcCell.id}`,
+          });
+          moves.push({
+            mode: "target",
+            targetNodeId: dst.nodeId,
+            nextCells: [...cells.slice(0, insertAt), applied, ...cells.slice(insertAt)],
+            description: `Apply subproof (${hypRef} → ${srcRef}) to ${dstRef}`,
+          });
+        }
+
+        // 3. Generalized Equational Subproof Rewrite: `[u] ... L(u) = R(u)` dragged onto any matching subterm `L(t)`
+        if (
+          barHyps.length === 0 &&
+          Array.isArray(srcRootU) &&
+          unwrapMathJson(srcRootU[0]) === "Equal" &&
+          srcRootU.length === 3
+        ) {
+          const bindings = new Map<string, MathJson>();
+          if (unifyPattern(srcRootU[1], dst.mathJson, barWildcards, bindings)) {
+            const rhsInst = substitutePattern(srcRootU[2], bindings);
+            const rewrittenMj = replaceAtPath(dstCell.math_json, dst.path, rhsInst);
+            const insertAt = dst.cellIdx + 1;
+            const newId = deterministicCellId("c", cells, `subrw_${srcCell.id}_${dstCell.id}`);
+            const rwCell = makeSyntheticCell({
+              id: newId,
+              depth: dstCell.depth,
+              role: "claim",
+              label: nextStepLabel(cells),
+              mathJson: rewrittenMj,
+              rule: "Omega",
+              refs: [dstCell.label || `${dst.cellIdx + 1}`, srcRef],
+              tactic: "omega",
+              emergeFromId: `row-${srcCell.id}`,
+            });
+            moves.push({
+              mode: "target",
+              targetNodeId: dst.nodeId,
+              nextCells: [...cells.slice(0, insertAt), rwCell, ...cells.slice(insertAt)],
+              description: `Rewrite via subproof ${srcRef}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
   return moves;
 }
 

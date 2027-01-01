@@ -1063,7 +1063,12 @@ def extract_active_rules(sheet: Sheet) -> list[dict[str, Any]]:
                         flagged.append(cj.domain.var)
                     elif cj.role == "hypothesis" and last_body is None:
                         hyps.append(cj)
-                    elif cj.role in ("claim", "calc", "goal") and not _is_open_hole_fields(cj.role, cj.rule, cj.tactic):
+                    elif (
+                        cj.role in ("claim", "calc", "goal")
+                        and not _is_open_hole_fields(cj.role, cj.rule, cj.tactic)
+                        and cj.hole_kind != "error_hole"
+                        and not cj.refuted_bit
+                    ):
                         last_body = cj
                 j += 1
             is_closed = j < n and sheet.cells[j].depth < d

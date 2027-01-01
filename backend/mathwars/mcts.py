@@ -189,22 +189,56 @@ def run_mcts_search(
                 continue
 
             compiled = sheet_to_lean(child_sheet)
-            ver = verifier.verify(
-                theorem_name=sequent["theorem_name"],
-                theorem_signature=sequent["theorem_signature"],
-                tactic_body=compiled.tactic_body,
-                line_to_fitch_id=compiled.line_to_fitch_id,
-                allow_sorry=False,
-            )
+            has_open_holes = any(c.hole_kind == "empty_hole" for c in child_sheet.cells)
+            parent_beam_handle = (leaf.get("verification") or {}).get("beam_handle")
+
+            if (
+                op[0] == "@edit"
+                and len(op) >= 3
+                and isinstance(op[2], dict)
+                and op[2].get("tactic")
+                and str(op[2]["tactic"]).strip() not in ("?", "sorry")
+            ):
+                prefix_lines = [ln for ln in compiled_cur.tactic_body.splitlines() if ln.strip() != "sorry"]
+                probe_ver = verifier.beam_branch_probe(
+                    theorem_name=sequent["theorem_name"],
+                    theorem_signature=sequent["theorem_signature"],
+                    prefix_tactic_body="\n".join(prefix_lines),
+                    candidate_tactic=str(op[2]["tactic"]),
+                    parent_handle=parent_beam_handle,
+                )
+                if probe_ver.kernel_available and not probe_ver.verified and probe_ver.error_reason:
+                    ver = probe_ver
+                else:
+                    ver = verifier.verify(
+                        theorem_name=sequent["theorem_name"],
+                        theorem_signature=sequent["theorem_signature"],
+                        tactic_body=compiled.tactic_body,
+                        line_to_fitch_id=compiled.line_to_fitch_id,
+                        allow_sorry=has_open_holes,
+                    )
+                    if probe_ver.beam_handle and ver.beam_handle is None:
+                        from dataclasses import replace
+
+                        ver = replace(ver, beam_handle=probe_ver.beam_handle)
+            else:
+                ver = verifier.verify(
+                    theorem_name=sequent["theorem_name"],
+                    theorem_signature=sequent["theorem_signature"],
+                    tactic_body=compiled.tactic_body,
+                    line_to_fitch_id=compiled.line_to_fitch_id,
+                    allow_sorry=has_open_holes,
+                )
             err_msgs = {
                 d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id
             }
-            mark_sheet_kernel_verified(
-                child_sheet,
-                error_fitch_ids=set(err_msgs.keys()),
-                error_messages=err_msgs,
-                full_verified=ver.verified,
-            )
+            if ver.kernel_available or err_msgs:
+                mark_sheet_kernel_verified(
+                    child_sheet,
+                    error_fitch_ids=set(err_msgs.keys()),
+                    error_messages=err_msgs,
+                    full_verified=ver.verified,
+                )
 
             if ver.verified:
                 val = 1.0

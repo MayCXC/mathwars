@@ -21,7 +21,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -340,56 +339,61 @@ class LeanKernelVerifier:
         if beam_bin and self.lean_env_dir.is_dir():
             t0 = time.monotonic()
             env = self._clean_lean_env()
-            probe_rel = f"BeamProbe_{uuid.uuid4().hex[:10]}.lean"
-            probe_file = self.lean_env_dir / probe_rel
-            try:
-                if self._ensure_beam_daemon(beam_bin, env):
-                    root_arg = str(self.lean_env_dir)
-                    if parent_handle and isinstance(parent_handle, dict) and parent_handle.get("rel_path"):
-                        rel = str(parent_handle["rel_path"])
-                        proc = subprocess.run(
-                            [beam_bin, "--root", root_arg, "run-with", rel, "-", "--", candidate_tactic],
-                            cwd=root_arg,
-                            env=env,
-                            input=json.dumps(parent_handle["handle"]),
-                            capture_output=True,
-                            text=True,
-                            timeout=min(8.0, self.timeout_s),
-                            check=False,
-                        )
-                        if proc.returncode == 0 and proc.stdout.strip():
-                            outer = json.loads(proc.stdout)
-                            res = outer.get("result") if isinstance(outer.get("result"), dict) else outer
-                            ok = bool(outer.get("ok", True)) and bool(res.get("success", True))
-                            ps = enrich_beam_proof_state(res.get("proof_state"))
-                            next_h = res.get("next_handle")
-                            msgs = res.get("messages") or []
-                            try_this = tuple(_extract_try_this("\n".join(str(m) for m in msgs)))
-                            err_msg = "" if ok else (str(msgs[0]) if msgs else "tactic failed")
-                            return VerificationResult(
-                                verified=(ok and len(ps["goals"]) == 0),
-                                kernel_available=True,
-                                elapsed_ms=int((time.monotonic() - t0) * 1000),
-                                proof_state=ps,
-                                try_this=try_this,
-                                beam_handle={"rel_path": rel, "handle": next_h} if next_h else None,
-                                error_reason=err_msg,
+            scratch_rel = "BeamScratch.lean"
+            scratch_file = self.lean_env_dir / scratch_rel
+            root_arg = str(self.lean_env_dir)
+            with self._beam_lock:
+                try:
+                    if self._ensure_beam_daemon(beam_bin, env):
+                        if (
+                            parent_handle
+                            and isinstance(parent_handle, dict)
+                            and parent_handle.get("rel_path") == scratch_rel
+                            and parent_handle.get("handle")
+                        ):
+                            proc = subprocess.run(
+                                [beam_bin, "--root", root_arg, "run-with", scratch_rel, "-", "--", candidate_tactic],
+                                cwd=root_arg,
+                                env=env,
+                                input=json.dumps(parent_handle["handle"]),
+                                capture_output=True,
+                                text=True,
+                                timeout=min(8.0, self.timeout_s),
+                                check=False,
                             )
-                    else:
+                            if proc.returncode == 0 and proc.stdout.strip():
+                                outer = json.loads(proc.stdout)
+                                res = outer.get("result") if isinstance(outer.get("result"), dict) else outer
+                                ok = bool(outer.get("ok", True)) and bool(res.get("success", True))
+                                ps = enrich_beam_proof_state(res.get("proof_state"))
+                                next_h = res.get("next_handle")
+                                msgs = res.get("messages") or []
+                                try_this = tuple(_extract_try_this("\n".join(str(m) for m in msgs)))
+                                err_msg = "" if ok else (str(msgs[0]) if msgs else "tactic failed")
+                                return VerificationResult(
+                                    verified=(ok and len(ps["goals"]) == 0),
+                                    kernel_available=True,
+                                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                    proof_state=ps,
+                                    try_this=try_this,
+                                    beam_handle={"rel_path": scratch_rel, "handle": next_h} if next_h else None,
+                                    error_reason=err_msg,
+                                )
+
                         body = f"{prefix_tactic_body.rstrip()}\n  sorry" if prefix_tactic_body.strip() else "  sorry"
                         source, body_start = assemble_verification_file(
                             theorem_name=theorem_name,
                             theorem_signature=theorem_signature,
                             tactic_body=body,
                         )
-                        probe_file.write_text(source, encoding="utf-8")
+                        scratch_file.write_text(source, encoding="utf-8")
                         sync_p = subprocess.run(
-                            [beam_bin, "--root", root_arg, "sync", probe_rel],
+                            [beam_bin, "--root", root_arg, "sync", scratch_rel],
                             cwd=root_arg,
                             env=env,
                             capture_output=True,
                             text=True,
-                            timeout=min(8.0, self.timeout_s),
+                            timeout=min(10.0, self.timeout_s),
                             check=False,
                         )
                         if sync_p.returncode == 0 and sync_p.stdout.strip():
@@ -401,16 +405,16 @@ class LeanKernelVerifier:
                                     beam_bin,
                                     "--root",
                                     root_arg,
-                                    "run-at",
-                                    probe_rel,
+                                    "run-at-handle",
+                                    scratch_rel,
                                     doc_ver,
                                     str(sorry_line_0),
                                     "2",
-                                    "--",
-                                    candidate_tactic,
+                                    "--stdin",
                                 ],
                                 cwd=root_arg,
                                 env=env,
+                                input=candidate_tactic,
                                 capture_output=True,
                                 text=True,
                                 timeout=min(8.0, self.timeout_s),
@@ -421,6 +425,7 @@ class LeanKernelVerifier:
                                 res = outer.get("result") if isinstance(outer.get("result"), dict) else outer
                                 ok = bool(outer.get("ok", True)) and bool(res.get("success", True))
                                 ps = enrich_beam_proof_state(res.get("proof_state"))
+                                next_h = res.get("next_handle")
                                 msgs = res.get("messages") or []
                                 try_this = tuple(_extract_try_this("\n".join(str(m) for m in msgs)))
                                 err_msg = "" if ok else (str(msgs[0]) if msgs else "tactic failed")
@@ -430,24 +435,11 @@ class LeanKernelVerifier:
                                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                                     proof_state=ps,
                                     try_this=try_this,
+                                    beam_handle={"rel_path": scratch_rel, "handle": next_h} if next_h else None,
                                     error_reason=err_msg,
                                 )
-            except Exception:
-                pass
-            finally:
-                try:
-                    if probe_file.exists():
-                        subprocess.run(
-                            [beam_bin, "--root", str(self.lean_env_dir), "close", probe_rel],
-                            cwd=str(self.lean_env_dir),
-                            env=env,
-                            capture_output=True,
-                            timeout=1.5,
-                            check=False,
-                        )
-                        probe_file.unlink(missing_ok=True)
                 except Exception:
-                    probe_file.unlink(missing_ok=True)
+                    pass
 
         combined_body = (
             f"{prefix_tactic_body.rstrip()}\n  {candidate_tactic}"

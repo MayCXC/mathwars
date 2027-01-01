@@ -216,3 +216,15 @@ def test_multiline_have_folding_and_cvrdt_sheet_lattice_join(tmp_path: Path) -> 
     assert h_sq_joined["refuted_bit"] is True
     assert h_sq_joined["lattice"] == "contradiction"
     assert h_sq_joined["counterexample"] == {"a": "0", "b": "0"}
+
+    # Refuted closed subproofs must NOT be exported as reusable rules ("eat itself" validity guard)
+    bad_subproof = parse_homoiconic_fitch(
+        " 1 | [a : Int ∈ -4..4]                        [Flagged]\n"
+        " 2 | | h_sub : a >= 0                         [Hypothesis]\n"
+        " 3 | | h_bad : a > 2                          [Have h_sub]\n"
+        " 4 | goal : a = a                             [?]\n",
+        theorem_name="t_bad_sub",
+        theorem_signature="(a : Int) : a = a",
+    )
+    assert bad_subproof.cells[2].lattice == "refuted"
+    assert not any(r.get("from_subproof") for r in extract_active_rules(bad_subproof))

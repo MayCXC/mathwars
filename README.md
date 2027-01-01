@@ -46,8 +46,8 @@ w(d) = \frac{1}{1 + d}, \qquad \sum_{i=0}^{N-1} \frac{1}{1 + i} = H_N = \Theta(\
 ```
 - **RM3 + MMR:** Viewer-neighborhood profile interpolation paired with Maximal Marginal Relevance diversity reranking.
 
-### 6. Stateless MCP Server (`/mcp`)
-External agents connect over stateless Streamable HTTP (`https://mathwars.cloud.run/mcp`) to inspect Sequents, read Proof-DAG CRDT states, probe symbolic identities (`explore_algebra`), step or search derivations (`step_proof_dag`, `search_proof_mcts`, `check_proof`), and submit or rank Solutions (`submit_solution`, `get_solutions`, `vote_solution`, `save_memory`, `recall_memory`).
+### 6. Agent-Native MCP Server (`/mcp`)
+External agents connect over Streamable HTTP (`https://mathwars.cloud.run/mcp`) to inspect Sequents, read Proof-DAG CRDT states, speculatively probe steps (`probe_sheet`, `explore_algebra`), step or search derivations (`step_proof_dag`, `search_proof_mcts`, `check_proof`), and submit or rank Solutions (`submit_solution`, `get_solutions`, `vote_solution`, `save_memory`, `recall_memory`).
 
 ## Verification & Build
 

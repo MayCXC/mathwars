@@ -576,12 +576,13 @@ def create_app(
         )
         err_msgs = {d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
         full_ver = ver.verified
-        mark_sheet_kernel_verified(
-            sheet,
-            error_fitch_ids=set(err_msgs.keys()),
-            error_messages=err_msgs,
-            full_verified=full_ver,
-        )
+        if ver.kernel_available or err_msgs:
+            mark_sheet_kernel_verified(
+                sheet,
+                error_fitch_ids=set(err_msgs.keys()),
+                error_messages=err_msgs,
+                full_verified=full_ver,
+            )
         if req.state_id:
             existing_node = mw_store.get_proof_node(req.state_id)
             if existing_node is not None:
