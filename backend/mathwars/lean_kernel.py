@@ -181,9 +181,10 @@ def assemble_verification_file(
         f"theorem {theorem_name} {theorem_signature} := by",
     ]
     body_start_line = len(header_lines) + 1
-    body_lines = [
-        ("  " + ln if ln.strip() and not ln.startswith("  ") else ln) for ln in (tactic_body or "").splitlines()
-    ]
+    raw_body_lines = (tactic_body or "").splitlines()
+    min_indent = min((len(ln) - len(ln.lstrip(" ")) for ln in raw_body_lines if ln.strip()), default=0)
+    pad = " " * max(0, 2 - min_indent)
+    body_lines = [(pad + ln if ln.strip() else ln) for ln in raw_body_lines]
     footer_lines = [
         "",
         f"#print axioms {theorem_name}",
@@ -266,6 +267,20 @@ class LeanKernelVerifier:
         except Exception:
             return False
         return False
+
+    def warmup(self) -> None:
+        """Pre-warm `lean-beam serve` and `BeamScratch.lean`'s `import MathWarsLib` snapshot on container start."""
+        _, _, beam_bin = find_lean_binaries()
+        if not beam_bin or not self.lean_env_dir.is_dir():
+            return
+        self._verify_via_warm_beam(
+            beam_bin=beam_bin,
+            theorem_name="_beam_warmup",
+            theorem_signature=": True",
+            tactic_body="  trivial",
+            line_to_fitch_id={},
+            allow_sorry=False,
+        )
 
     def status(self) -> dict[str, Any]:
         lake, lean, beam = find_lean_binaries()

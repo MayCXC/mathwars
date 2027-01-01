@@ -1471,23 +1471,28 @@ def merge_sheet_lattice(
     incoming_sheet: dict[str, Any],
 ) -> dict[str, Any]:
     """CvRDT componentwise `(p1 | p2, r1 | r2)` join across matching cell IDs in two Sheet snapshots."""
-    if not isinstance(existing_sheet, dict) or not isinstance(incoming_sheet, dict):
+    if not isinstance(incoming_sheet, dict):
         return incoming_sheet
-    old_cells = {str(c["id"]): c for c in (existing_sheet.get("cells") or []) if isinstance(c, dict) and c.get("id")}
-    if not old_cells:
-        return incoming_sheet
+    old_cells = (
+        {str(c["id"]): c for c in (existing_sheet.get("cells") or []) if isinstance(c, dict) and c.get("id")}
+        if isinstance(existing_sheet, dict)
+        else {}
+    )
+    inc_cells = {str(c["id"]): c for c in (incoming_sheet.get("cells") or []) if isinstance(c, dict) and c.get("id")}
     merged = Sheet.from_dict(incoming_sheet)
     for c in merged.cells:
-        prev = old_cells.get(c.id)
-        if not prev:
-            continue
-        prev_p = bool(prev.get("proved_bit"))
-        prev_r = bool(prev.get("refuted_bit"))
+        inc = inc_cells.get(c.id) or {}
+        prev = old_cells.get(c.id) or {}
+        if inc.get("hole_kind") == "error_hole":
+            c.hole_kind = "error_hole"
+        if inc.get("diagnostic"):
+            c.diagnostic = str(inc["diagnostic"])
         if c.hole_kind != "error_hole" and not _is_open_hole_fields(c.role, c.rule, c.tactic):
-            c.proved_bit = c.proved_bit or prev_p
-        c.refuted_bit = c.refuted_bit or prev_r
-        if c.witness is None and isinstance(prev.get("witness"), dict):
-            c.witness = dict(prev["witness"])
-        if c.counterexample is None and isinstance(prev.get("counterexample"), dict):
-            c.counterexample = dict(prev["counterexample"])
+            c.proved_bit = bool(c.proved_bit or inc.get("proved_bit") or prev.get("proved_bit"))
+        c.refuted_bit = bool(c.refuted_bit or inc.get("refuted_bit") or prev.get("refuted_bit"))
+        for src in (inc, prev):
+            if c.witness is None and isinstance(src.get("witness"), dict):
+                c.witness = dict(src["witness"])
+            if c.counterexample is None and isinstance(src.get("counterexample"), dict):
+                c.counterexample = dict(src["counterexample"])
     return merged.to_dict()

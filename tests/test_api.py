@@ -65,7 +65,7 @@ class _MockLeanVerifier(LeanKernelVerifier):
             )
         try_this = ("exact MathWars.int_am_gm a b",) if "exact?" in tactic_body else ()
         return VerificationResult(
-            verified=not allow_sorry,
+            verified=("sorry" not in tactic_body),
             kernel_available=True,
             elapsed_ms=4,
             axioms=("propext", "Quot.sound"),
