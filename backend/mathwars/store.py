@@ -208,6 +208,10 @@ class MathWarsStore:
         for d in docs:
             d.setdefault("solve_count", 0)
             d.setdefault("solution_count", 0)
+            if not d.get("signature_latex") and d.get("theorem_signature"):
+                from .mathjson import signature_to_latex
+
+                d["signature_latex"] = signature_to_latex(str(d["theorem_signature"]))
             d["solved"] = d["id"] in solved_set
         docs.sort(key=lambda s: (int(s.get("tier", 1)), s.get("theory", ""), s.get("id", "")))
         return docs
@@ -226,6 +230,10 @@ class MathWarsStore:
             return None
         data.setdefault("solve_count", 0)
         data.setdefault("solution_count", 0)
+        if not data.get("signature_latex") and data.get("theorem_signature"):
+            from .mathjson import signature_to_latex
+
+            data["signature_latex"] = signature_to_latex(str(data["theorem_signature"]))
         if isinstance(data.get("starter_sheet"), dict) and "lattice_summary" not in data["starter_sheet"]:
             from .sheet import Sheet
 

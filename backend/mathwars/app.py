@@ -7,7 +7,6 @@ import hashlib
 import hmac
 import json
 import mimetypes
-import re
 import time
 import uuid
 from collections import defaultdict
@@ -226,7 +225,7 @@ def create_app(
 
     def get_or_issue_solver_id(request: Request, response: Response) -> str:
         hdr = (request.headers.get("X-MathWars-Solver") or "").strip()
-        if hdr and re.match(r"^[A-Za-z0-9_.-]{3,64}$", hdr):
+        if 3 <= len(hdr) <= 64 and all(ch.isascii() and (ch.isalnum() or ch in "_.-") for ch in hdr):
             return hdr
         raw_cookie = request.cookies.get(_COOKIE_NAME, "")
         verified = _verify_sid(raw_cookie, cfg.session_secret)

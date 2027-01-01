@@ -9,9 +9,11 @@ directly to visual Fitch lines.
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from .lean_lexer import parse_tactic_stmt, tokenize_lean
+from .mathjson import expr_to_mathjson, mathjson_to_latex, parse_lean_signature
 
 LineKind = Literal["premise", "assumption", "step", "calc", "goal"]
 ScopeKind = Literal["root", "subproof", "case", "induction_zero", "induction_succ", "by_contra"]
@@ -109,51 +111,12 @@ class CompiledFitch:
     line_to_fitch_id: dict[int, str]  # 1-indexed line offset within tactic_body -> FitchLine.id
 
 
-# Deterministic Lean expression -> LaTeX converter for SmartMath rendering
-_LEAN_TO_TEX_REPLACEMENTS: tuple[tuple[str, str], ...] = (
-    ("↔", r" \leftrightarrow "),
-    ("<->", r" \leftrightarrow "),
-    ("→", r" \to "),
-    ("->", r" \to "),
-    ("∀", r"\forall "),
-    ("∃", r"\exists "),
-    ("∧", r" \land "),
-    ("/\\", r" \land "),
-    ("∨", r" \lor "),
-    ("\\/", r" \lor "),
-    ("¬", r"\neg "),
-    ("≤", r" \le "),
-    ("<=", r" \le "),
-    ("≥", r" \ge "),
-    (">=", r" \ge "),
-    ("≠", r" \ne "),
-    ("!=", r" \ne "),
-    ("∣", r" \mid "),
-    ("ℕ", r"\mathbb{N}"),
-    ("ℤ", r"\mathbb{Z}"),
-    ("ℚ", r"\mathbb{Q}"),
-    ("ℝ", r"\mathbb{R}"),
-    ("False", r"\bot"),
-    ("True", r"\top"),
-    ("*", r" \cdot "),
-)
-
-
 def lean_expr_to_latex(expr: str) -> str:
-    """Convert a Lean 4 / Fitch math expression cleanly into KaTeX-compatible LaTeX."""
+    """Project a Lean 4 / Fitch math expression into KaTeX LaTeX via the `MathJSON` AST."""
     s = (expr or "").strip()
     if not s:
         return ""
-    s = re.sub(r"\bNat\b", r"\\mathbb{N}", s)
-    s = re.sub(r"\bInt\b", r"\\mathbb{Z}", s)
-    s = re.sub(r"\bRat\b", r"\\mathbb{Q}", s)
-    s = re.sub(r"\bReal\b", r"\\mathbb{R}", s)
-    for src, dst in _LEAN_TO_TEX_REPLACEMENTS:
-        s = s.replace(src, dst)
-    # Compact exponent notation like a^2 -> a^{2}
-    s = re.sub(r"\^([A-Za-z0-9]+)", r"^{\1}", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
+    return mathjson_to_latex(expr_to_mathjson(s))
 
 
 def _rule_to_lean_tactic(line: FitchLine) -> str:
@@ -406,80 +369,38 @@ def fitch_to_lean(root: FitchScope) -> CompiledFitch:
 
 # --- Reverse parser: Lean 4 tactic script -> structured FitchScope tree ---
 
-_HAVE_RE = re.compile(r"^have\s+([A-Za-z0-9_']*)\s*:\s*(.+?)\s*:=\s*(?:by\s+)?(.+)$")
-_HAVE_HEAD_BY_RE = re.compile(r"^have\s+([A-Za-z0-9_']*)\s*:\s*(.+?)\s*:=\s*by$")
-_INTRO_RE = re.compile(r"^intro\s+(.+)$")
-_BY_CASES_RE = re.compile(r"^by_cases\s+([A-Za-z0-9_']+)\s*:\s*(.+)$")
-_BY_CONTRA_RE = re.compile(r"^by_contra(?:\s+([A-Za-z0-9_']+))?$")
-_INDUCTION_RE = re.compile(r"^induction\s+([A-Za-z0-9_']+)\s+with$")
-_CASE_BRANCH_RE = re.compile(r"^\|\s*([A-Za-z0-9_']+)\s*(.*?)\s*=>\s*(.*)$")
-
 
 def iter_lean_binders(binders_str: str, *, include_implicit: bool = True) -> list[tuple[str, str]]:
-    """Scan balanced `(names : Type)` and optional `{names : Type}` binders (supporting nested parens in `Type`)."""
+    """Extract balanced `(names : Type)` and optional `{names : Type}` binders via `parse_lean_signature`."""
+    parsed = parse_lean_signature(f"{binders_str} : True")
     out: list[tuple[str, str]] = []
-    allowed_open = "({" if include_implicit else "("
-    n = len(binders_str)
-    i = 0
-    while i < n:
-        ch = binders_str[i]
-        if ch not in allowed_open:
-            i += 1
+    for b in parsed.binders:
+        if b.implicit and not include_implicit:
             continue
-        close_ch = ")" if ch == "(" else "}"
-        depth = 0
-        j = i
-        colon_pos = -1
-        while j < n:
-            c = binders_str[j]
-            if c in "([{⟨":
-                depth += 1
-            elif c in ")]}⟩":
-                depth -= 1
-                if depth == 0 and c == close_ch:
-                    break
-            elif c == ":" and depth == 1 and colon_pos < 0:
-                colon_pos = j
-            j += 1
-        if colon_pos > i + 1 and j < n:
-            names = binders_str[i + 1 : colon_pos].strip()
-            typ = binders_str[colon_pos + 1 : j].strip()
-            if names and typ:
-                out.append((names, typ))
-        i = j + 1
+        out.append((" ".join(b.names), b.type_str))
     return out
 
 
 def _extract_premises_from_signature(signature: str) -> tuple[list[FitchLine], str]:
-    """Parse `(h1 : P) (x : Nat) : Goal` into premise FitchLines and goal string."""
+    """Parse `(h1 : P) (x : Nat) : Goal` into explicit premise `FitchLine`s and goal string."""
+    parsed = parse_lean_signature(signature)
     premises: list[FitchLine] = []
-    s = (signature or "").strip()
-    # Find top-level `:` separating binders from goal type
-    depth = 0
-    goal_colon = -1
-    for idx, ch in enumerate(s):
-        if ch in "([{⟨":
-            depth += 1
-        elif ch in ")]}⟩":
-            depth = max(0, depth - 1)
-        elif ch == ":" and depth == 0:
-            goal_colon = idx
-            break
-    binders_str = s[:goal_colon] if goal_colon >= 0 else ""
-    goal_str = s[goal_colon + 1 :].strip() if goal_colon >= 0 else s
-    goal_str = re.sub(r":=\s*by.*$", "", goal_str).strip()
-
-    for idx, (names, typ) in enumerate(iter_lean_binders(binders_str, include_implicit=False)):
+    p_idx = 0
+    for b in parsed.binders:
+        if b.implicit:
+            continue
+        names_s = " ".join(b.names)
         premises.append(
             FitchLine(
-                id=f"p{idx}",
-                label=names,
-                formula=f"{names} : {typ}",
+                id=f"p{p_idx}",
+                label=names_s,
+                formula=f"{names_s} : {b.type_str}",
                 rule="Premise",
                 kind="premise",
             )
         )
-    return premises, goal_str
+        p_idx += 1
+    return premises, parsed.goal_str
 
 
 def _strip_outer_parens(s: str) -> str:
@@ -557,7 +478,7 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
     while idx_ln < len(raw_lines_unfolded):
         cur = raw_lines_unfolded[idx_ln]
         cur_indent = len(cur) - len(cur.lstrip(" "))
-        if _HAVE_HEAD_BY_RE.match(cur.strip()):
+        if parse_tactic_stmt(cur).kind == "have_by_head":
             sub_tacs: list[str] = []
             idx_ln += 1
             while idx_ln < len(raw_lines_unfolded):
@@ -603,7 +524,10 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
             if lhs.startswith("_ "):
                 lhs = lhs[2:].strip()
             rhs = parts[1].strip() if len(parts) > 1 else "rfl"
-            rhs = re.sub(r"^by\s+", "", rhs).strip()
+            if rhs == "by":
+                rhs = "rfl"
+            elif rhs.startswith("by ") or rhs.startswith("by\t"):
+                rhs = rhs[2:].strip()
             current_scope.items.append(
                 FitchLine(
                     id=next_id("c"),
@@ -629,14 +553,16 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
                 )
             continue
 
-        m_ind = _INDUCTION_RE.match(line)
-        if m_ind:
-            pending_induction_var = m_ind.group(1)
+        stmt = parse_tactic_stmt(line)
+
+        if stmt.kind == "induction_with":
+            pending_induction_var = stmt.label
             continue
 
-        m_br = _CASE_BRANCH_RE.match(line)
-        if m_br:
-            ctor, binders, inline_tac = m_br.group(1), m_br.group(2).strip(), m_br.group(3).strip()
+        if stmt.kind == "case_branch":
+            ctor = stmt.label
+            binders_s = " ".join(stmt.names)
+            inline_tac = stmt.rhs_str
             # Attach induction/cases branches to enclosing scope
             while len(scope_stack) > 1 and scope_stack[-1][1].kind in ("induction_zero", "induction_succ", "case"):
                 scope_stack.pop()
@@ -644,13 +570,13 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
             skind: ScopeKind = "induction_zero" if ctor == "zero" else ("induction_succ" if ctor == "succ" else "case")
             assumps = [
                 FitchLine(id=next_id("a"), label=b, formula=b, rule="Assume", kind="assumption")
-                for b in binders.split()
+                for b in stmt.names
                 if b
             ]
             br_scope = FitchScope(
                 id=next_id("s"),
                 kind=skind,
-                title=f"Case {ctor}" + (f" ({binders})" if binders else ""),
+                title=f"Case {ctor}" + (f" ({binders_s})" if binders_s else ""),
                 split_expr=pending_induction_var if skind == "induction_zero" else "",
                 assumptions=assumps,
                 items=[],
@@ -664,10 +590,9 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
                 )
             continue
 
-        m_intro = _INTRO_RE.match(line)
-        if m_intro:
-            names = [n for n in m_intro.group(1).strip().split() if n]
-            assumps: list[FitchLine] = []
+        if stmt.kind == "intro":
+            names = list(stmt.names)
+            assumps = []
             for n in names:
                 hyp_prop, active_goal = _peel_intro_hypothesis(active_goal, n)
                 assumps.append(FitchLine(id=next_id("a"), label=n, formula=hyp_prop, rule="Assume", kind="assumption"))
@@ -683,9 +608,8 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
             current_scope = sub
             continue
 
-        m_bc = _BY_CASES_RE.match(line)
-        if m_bc:
-            cname, prop = m_bc.group(1), m_bc.group(2).strip()
+        if stmt.kind == "by_cases":
+            cname, prop = stmt.label, stmt.type_str
             current_scope.items.append(
                 FitchLine(
                     id=next_id("l"),
@@ -698,9 +622,8 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
             )
             continue
 
-        m_contra = _BY_CONTRA_RE.match(line)
-        if m_contra:
-            cname = m_contra.group(1) or "hcontra"
+        if stmt.kind == "by_contra":
+            cname = stmt.label or "hcontra"
             sub = FitchScope(
                 id=next_id("s"),
                 kind="by_contra",
@@ -717,9 +640,8 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
             current_scope = sub
             continue
 
-        m_have = _HAVE_RE.match(line)
-        if m_have:
-            lbl, prop, tac = m_have.group(1).strip(), m_have.group(2).strip(), m_have.group(3).strip()
+        if stmt.kind == "have":
+            lbl, prop, tac = stmt.label, stmt.type_str, stmt.rhs_str
             current_scope.items.append(
                 FitchLine(
                     id=next_id("l"),
@@ -751,9 +673,6 @@ def lean_to_fitch(tactic_body: str, *, theorem_signature: str = "") -> FitchScop
 
 # --- Canonical proof AST normalization & metrics (Codewars-style grouping + proof golf) ---
 
-_COMMENT_LINE_RE = re.compile(r"--[^\n]*")
-_BLOCK_COMMENT_RE = re.compile(r"/-.*?-/", re.DOTALL)
-_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*|[0-9]+|[^\sA-Za-z0-9_']+")
 _LEAN_KEYWORDS = frozenset(
     {
         "by",
@@ -817,34 +736,33 @@ _SLEDGEHAMMERS = frozenset({"omega", "decide", "simp", "simp_all", "aesop", "gri
 
 def canonicalize_proof(tactic_body: str) -> tuple[str, str]:
     """Return `(normalized_skeleton, sha256_hex)` collapsing whitespace, comments, and local binder renames."""
-    cleaned = _BLOCK_COMMENT_RE.sub("", tactic_body or "")
-    cleaned = _COMMENT_LINE_RE.sub("", cleaned)
-    tokens = _TOKEN_RE.findall(cleaned)
+    lean_toks = tokenize_lean(tactic_body or "")
 
     # Alpha-normalize local identifiers introduced via `intro`/`have`/`by_contra`/`by_cases`
     rename: dict[str, str] = {}
     out: list[str] = []
     i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in ("intro", "by_contra", "by_cases") and i + 1 < len(tokens):
+    while i < len(lean_toks):
+        tok = lean_toks[i].val
+        if tok in ("intro", "by_contra", "by_cases") and i + 1 < len(lean_toks):
             out.append(tok)
             i += 1
             while (
-                i < len(tokens)
-                and re.match(r"^[A-Za-z_][A-Za-z0-9_']*$", tokens[i])
-                and tokens[i] not in _LEAN_KEYWORDS
+                i < len(lean_toks)
+                and lean_toks[i].kind == "IDENT"
+                and "." not in lean_toks[i].val
+                and lean_toks[i].val not in _LEAN_KEYWORDS
             ):
-                name = tokens[i]
+                name = lean_toks[i].val
                 if name not in rename:
                     rename[name] = f"v{len(rename)}"
                 out.append(rename[name])
                 i += 1
             continue
-        if tok == "have" and i + 1 < len(tokens) and tokens[i + 1] != ":":
+        if tok == "have" and i + 1 < len(lean_toks) and lean_toks[i + 1].val != ":":
             out.append(tok)
-            name = tokens[i + 1]
-            if name not in _LEAN_KEYWORDS:
+            name = lean_toks[i + 1].val
+            if lean_toks[i + 1].kind == "IDENT" and name not in _LEAN_KEYWORDS:
                 if name not in rename:
                     rename[name] = f"v{len(rename)}"
                 out.append(rename[name])
@@ -871,16 +789,14 @@ def compute_proof_metrics(
     axioms: list[str],
 ) -> dict[str, Any]:
     """Compute transparent formal proof metrics displayed alongside community ratings."""
-    cleaned = _BLOCK_COMMENT_RE.sub("", tactic_body or "")
-    cleaned = _COMMENT_LINE_RE.sub("", cleaned)
-    non_empty = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-    tokens = _TOKEN_RE.findall(cleaned)
-    sledge_hits = sum(1 for t in tokens if t in _SLEDGEHAMMERS)
-    tactic_lines = max(1, len(non_empty))
+    lean_toks = tokenize_lean(tactic_body or "")
+    distinct_lines = {t.line for t in lean_toks}
+    sledge_hits = sum(1 for t in lean_toks if t.kind == "IDENT" and t.val in _SLEDGEHAMMERS)
+    tactic_lines = max(1, len(distinct_lines))
     uses_classical = any("Classical.choice" in ax for ax in axioms)
     return {
-        "step_count": len(non_empty),
-        "token_count": len(tokens),
+        "step_count": len(distinct_lines),
+        "token_count": len(lean_toks),
         "fitch_depth": _scope_depth(fitch_tree),
         "sledgehammer_ratio": round(min(1.0, sledge_hits / tactic_lines), 3),
         "constructive": not uses_classical,

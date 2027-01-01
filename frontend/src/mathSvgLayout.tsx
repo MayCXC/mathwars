@@ -1,5 +1,6 @@
 import { type DragSpecBrand, type Svgx, translate } from "dragology";
 import React from "react";
+import { isAsciiAlpha } from "./formulaParser";
 import { makeNodeId, unwrapMathJson } from "./mathEngine";
 import type { MathJson } from "./types";
 
@@ -122,7 +123,7 @@ const CONST_GLYPH: Record<string, string> = {
 };
 
 function isSingleItalicVar(sym: string): boolean {
-  return /^[a-zA-Z]$/.test(sym);
+  return sym.length === 1 && isAsciiAlpha(sym);
 }
 
 /**
@@ -254,6 +255,10 @@ export function layoutMathBox(
   }
 
   const args = u.slice(1);
+
+  if (head === "HasType" && args.length === 2) {
+    return layoutMathBox(args[0], [...path, 1], ctx, parentPrec);
+  }
 
   if ((head === "Divide" || head === "Rational") && args.length === 2) {
     const childCtx = { ...ctx, fontSize: fs * 0.92 };

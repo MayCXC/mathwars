@@ -4,33 +4,24 @@ from __future__ import annotations
 
 import itertools
 import math
-import re
 from collections.abc import Mapping
 from fractions import Fraction
 from typing import Any
 
 import sympy as sp
-from sympy.parsing.sympy_parser import (
-    convert_xor,
-    implicit_multiplication_application,
-    parse_expr,
-    standard_transformations,
-)
 
 from .mathjson import (
     MathJson,
     UndecidableTermError,
     eval_mathjson_exact,
     expr_to_mathjson,
+    mathjson_to_lean,
+    mathjson_to_sympy,
     sympy_to_mathjson,
+    unwrap_mathjson,
 )
 
-_TRANSFORMS = standard_transformations + (
-    implicit_multiplication_application,
-    convert_xor,
-)
-
-_ALLOWED_LOCALS: dict[str, Any] = {
+_ALLOWED_SYMBOLS: dict[str, sp.Symbol] = {
     "x": sp.Symbol("x", real=True),
     "y": sp.Symbol("y", real=True),
     "z": sp.Symbol("z", real=True),
@@ -41,60 +32,25 @@ _ALLOWED_LOCALS: dict[str, Any] = {
     "m": sp.Symbol("m", real=True),
     "n": sp.Symbol("n", real=True),
     "t": sp.Symbol("t", real=True),
-    "pi": sp.pi,
-    "e": sp.E,
-    "sin": sp.sin,
-    "cos": sp.cos,
-    "tan": sp.tan,
-    "exp": sp.exp,
-    "log": sp.log,
-    "ln": sp.log,
-    "sqrt": sp.sqrt,
-    "abs": sp.Abs,
-    "Abs": sp.Abs,
-    "floor": sp.floor,
-    "ceiling": sp.ceiling,
-    "factorial": sp.factorial,
-    "isprime": sp.isprime,
 }
 
-_FORBIDDEN_RE = re.compile(r"__|import|exec|eval|open|os\.|sys\.|lambda|class|def\b", re.IGNORECASE)
-
-_GLOBAL_DICT: dict[str, Any] = {
-    "__builtins__": {},
-    "Symbol": sp.Symbol,
-    "Integer": sp.Integer,
-    "Float": sp.Float,
-    "Rational": sp.Rational,
-    "Function": sp.Function,
+_REL_HEAD_TO_OP: dict[str, str] = {
+    "Equal": "=",
+    "NotEqual": "!=",
+    "LessEqual": "<=",
+    "Less": "<",
+    "GreaterEqual": ">=",
+    "Greater": ">",
 }
 
 
-def _safe_parse(expr_str: str) -> sp.Expr:
+def _safe_parse_ast(expr_str: str) -> tuple[MathJson, sp.Expr]:
+    """Parse an algebraic expression via recursive-descent `expr_to_mathjson` -> `mathjson_to_sympy` (zero `eval`)."""
     text = (expr_str or "").strip()
     if not text or len(text) > 300:
         raise ValueError("Expression must be 1..300 characters")
-    if _FORBIDDEN_RE.search(text):
-        raise ValueError("Disallowed token in mathematical expression")
-    text = (
-        text.replace("−", "-")
-        .replace("×", "*")
-        .replace("·", "*")
-        .replace("÷", "/")
-        .replace("≤", "<=")
-        .replace("≥", ">=")
-        .replace("≠", "!=")
-    )
-    return parse_expr(text, local_dict=_ALLOWED_LOCALS, global_dict=_GLOBAL_DICT, transformations=_TRANSFORMS)
-
-
-def _split_relation(raw: str) -> tuple[str | None, str, str | None]:
-    norm = raw.replace("≤", "<=").replace("≥", ">=").replace("≠", "!=")
-    for op in ("<=", ">=", "!=", "==", "<", ">", "="):
-        if op in norm:
-            lhs, rhs = norm.split(op, 1)
-            return op, lhs.strip(), rhs.strip()
-    return None, norm.strip(), None
+    ast = expr_to_mathjson(text)
+    return ast, mathjson_to_sympy(ast, _ALLOWED_SYMBOLS)
 
 
 def _rel_head(op: str) -> str:
@@ -119,15 +75,24 @@ def evaluate_algebra_repl(
 ) -> dict[str, Any]:
     """Compute symbolic MathJSON pods, exact rational witness/counterexample probe, and curve samples."""
     raw = (expression or "").strip()
-    if not raw:
-        raise ValueError("Empty expression")
+    if not raw or len(raw) > 300:
+        raise ValueError("Expression must be 1..300 characters")
 
     param_map: dict[sp.Symbol, float] = {}
     for k, v in (params or {}).items():
-        if k in _ALLOWED_LOCALS and isinstance(_ALLOWED_LOCALS[k], sp.Symbol):
-            param_map[_ALLOWED_LOCALS[k]] = float(v)
+        if k in _ALLOWED_SYMBOLS:
+            param_map[_ALLOWED_SYMBOLS[k]] = float(v)
 
-    op, lhs_s, rhs_s = _split_relation(raw)
+    parsed_ast = expr_to_mathjson(raw)
+    core_ast, _ = unwrap_mathjson(parsed_ast)
+    op: str | None = None
+    lhs_raw_ast: MathJson = parsed_ast
+    rhs_raw_ast: MathJson | None = None
+    if isinstance(core_ast, list) and len(core_ast) == 3 and str(core_ast[0]) in _REL_HEAD_TO_OP:
+        op = _REL_HEAD_TO_OP[str(core_ast[0])]
+        lhs_raw_ast = core_ast[1]
+        rhs_raw_ast = core_ast[2]
+
     pods: list[dict[str, Any]] = []
     plot_series: list[dict[str, Any]] = []
     counterexample: dict[str, Any] | None = None
@@ -137,9 +102,11 @@ def evaluate_algebra_repl(
     counterexample_witness: dict[str, str] | None = None
     suggested_lean_step: str = ""
 
-    if op is not None and rhs_s is not None:
-        lhs = _safe_parse(lhs_s)
-        rhs = _safe_parse(rhs_s)
+    if op is not None and rhs_raw_ast is not None:
+        lhs = mathjson_to_sympy(lhs_raw_ast, _ALLOWED_SYMBOLS)
+        rhs = mathjson_to_sympy(rhs_raw_ast, _ALLOWED_SYMBOLS)
+        lhs_s = mathjson_to_lean(lhs_raw_ast)
+        rhs_s = mathjson_to_lean(rhs_raw_ast)
         lhs_mj = sympy_to_mathjson(lhs)
         rhs_mj = sympy_to_mathjson(rhs)
         rel_mj: MathJson = [_rel_head(op), lhs_mj, rhs_mj]
@@ -188,7 +155,7 @@ def evaluate_algebra_repl(
                     "text": "Identity holds algebraically",
                 }
             )
-            suggested_lean_step = f"have h_id : {lhs_s} = {rhs_s} := by omega"
+            suggested_lean_step = f"have h_id : {lhs_s} = {rhs_s} := by first | omega | grind"
         elif op in ("=", "=="):
             sols = _safe_solve(diff, free_syms)
             if sols is not None:
@@ -201,7 +168,7 @@ def evaluate_algebra_repl(
                     }
                 )
         elif counterexample is None:
-            suggested_lean_step = f"have h_ineq : {lhs_s} {_op_lean(op)} {rhs_s} := by omega"
+            suggested_lean_step = f"have h_ineq : {lhs_s} {_op_lean(op)} {rhs_s} := by first | omega | grind"
 
         if counterexample is not None:
             ce_str = ", ".join(f"{k}={v}" for k, v in counterexample["assignment"].items())
@@ -219,12 +186,13 @@ def evaluate_algebra_repl(
                 }
             )
 
-        x_sym = _ALLOWED_LOCALS["x"]
+        x_sym = _ALLOWED_SYMBOLS["x"]
         plot_var = x_sym if x_sym in free_syms else (free_syms[0] if free_syms else x_sym)
         plot_series.append(_sample_curve("LHS", lhs, lhs_mj, param_map, plot_var, x_min, x_max, samples, "#2563eb"))
         plot_series.append(_sample_curve("RHS", rhs, rhs_mj, param_map, plot_var, x_min, x_max, samples, "#c2410c"))
+        all_syms = sorted(list(lhs.free_symbols | rhs.free_symbols), key=lambda z: z.name)
     else:
-        expr = _safe_parse(raw)
+        _, expr = _safe_parse_ast(raw)
         expr_mj = sympy_to_mathjson(expr)
         simp = sp.simplify(expr)
         expd = sp.expand(expr)
@@ -254,7 +222,7 @@ def evaluate_algebra_repl(
             suggested_lean_step = f"{expr} = {expd}"
 
         if free_syms:
-            primary = _ALLOWED_LOCALS["x"] if _ALLOWED_LOCALS["x"] in free_syms else free_syms[0]
+            primary = _ALLOWED_SYMBOLS["x"] if _ALLOWED_SYMBOLS["x"] in free_syms else free_syms[0]
             deriv = sp.diff(expr, primary)
             if deriv != 0:
                 pods.append(
@@ -285,11 +253,7 @@ def evaluate_algebra_repl(
                     "text": str(simp),
                 }
             )
-
-    all_syms = sorted(
-        list(_safe_parse(lhs_s).free_symbols | (_safe_parse(rhs_s).free_symbols if rhs_s else set())),
-        key=lambda z: z.name,
-    )
+        all_syms = free_syms
     primary_var_name = "x" if any(s.name == "x" for s in all_syms) else (all_syms[0].name if all_syms else "x")
     slider_vars = [s.name for s in all_syms if s.name not in (primary_var_name, "y")]
 

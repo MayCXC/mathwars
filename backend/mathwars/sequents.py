@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .fitch import FitchScope, lean_to_fitch
-from .mathjson import expr_to_mathjson
+from .mathjson import expr_to_mathjson, signature_to_latex
 from .sheet import Sheet, lean_to_sheet
 
 
@@ -85,6 +85,7 @@ class SequentSpec:
             "theorem_name": self.theorem_name,
             "theorem_signature": self.theorem_signature,
             "signature_math_json": expr_to_mathjson(self.theorem_signature),
+            "signature_latex": signature_to_latex(self.theorem_signature),
             "challenge_sha256": self.challenge_sha256,
             "seed_hash": self.seed_hash,
             "repl_expression": self.repl_expression,

@@ -15,6 +15,14 @@ import {
 } from "./api";
 import { DomainFigure, type WitnessPointState } from "./DomainFigure";
 import {
+  extractTrailingSymbolQuery,
+  parseFormulaToMathJson,
+  splitTopLevelLabel,
+  splitTrailingCitation,
+  splitWhitespace,
+  tryParseAssumePrefix,
+} from "./formulaParser";
+import {
   FitchStage,
   type InlineRowEditTarget,
   type LiveRowProbeFeedback,
@@ -24,6 +32,7 @@ import {
   computeRootConnectiveAction,
   computeRuleApplications,
   isCellOpenHole,
+  mathJsonEquals,
   mathJsonToFormula,
   unwrapMathJson,
 } from "./mathEngine";
@@ -41,43 +50,6 @@ function renderKatexInline(latex: string): string {
   } catch {
     return latex;
   }
-}
-
-function theoremSignatureToLatex(sig: string): string {
-  return sig
-    .replace(/\{([^}]+)\}/g, (_m, inner: string) => {
-      const spaced = inner.trim().replace(/\s+/g, "\\,");
-      return `\\{${spaced}\\}\\;`;
-    })
-    .replace(/\(([A-Za-z0-9_'\s]+)\s*:/g, (_m, vars: string) => {
-      const spaced = vars.trim().replace(/\s+/g, "\\,");
-      return `(${spaced} :`;
-    })
-    .replace(/∀\s+([A-Za-z0-9_'\s]+)\s*:/g, (_m, vars: string) => {
-      const spaced = vars.trim().replace(/\s+/g, "\\,");
-      return `∀ ${spaced} :`;
-    })
-    .replace(/\)\s*\(/g, ")\\;(")
-    .replace(/\)\s*:/g, ") \\vdash ")
-    .replace(/^\s*:\s*/, "\\vdash ")
-    .replace(/\bProp\b/g, "\\mathrm{Prop}")
-    .replace(/\bNat\b/g, "\\mathbb{N}")
-    .replace(/\bInt\b/g, "\\mathbb{Z}")
-    .replace(/\bRat\b/g, "\\mathbb{Q}")
-    .replace(/\bReal\b/g, "\\mathbb{R}")
-    .replace(/MathWars\.([A-Za-z0-9_]+)/g, "\\mathrm{$1}")
-    .replace(/∀/g, "\\forall ")
-    .replace(/∃/g, "\\exists ")
-    .replace(/→/g, "\\to ")
-    .replace(/↔/g, "\\leftrightarrow ")
-    .replace(/∧/g, "\\land ")
-    .replace(/∨/g, "\\lor ")
-    .replace(/¬/g, "\\neg ")
-    .replace(/≤/g, "\\le ")
-    .replace(/≥/g, "\\ge ")
-    .replace(/≠/g, "\\ne ")
-    .replace(/∣/g, "\\mid ")
-    .replace(/\*/g, "\\cdot ");
 }
 
 const _BARE_TACTIC_WORDS = new Set([
@@ -164,7 +136,7 @@ function parseJustificationSpec(citeRaw: string): {
     return { rule: prettyRule, refs: [], tactic: low };
   }
   if (low.startsWith("exists ") || low.startsWith("use ")) {
-    const witnessExpr = cite.split(/\s+/).slice(1).join(" ").trim();
+    const witnessExpr = splitWhitespace(cite).slice(1).join(" ").trim();
     return {
       rule: "∃I",
       refs: [witnessExpr],
@@ -172,11 +144,11 @@ function parseJustificationSpec(citeRaw: string): {
     };
   }
   if (_TACTIC_PREFIXES.some((p) => low.startsWith(p)) || cite.includes(";")) {
-    const headWord = cite.split(/\s+/)[0] || "Tactic";
+    const headWord = splitWhitespace(cite)[0] || "Tactic";
     const prettyRule = headWord[0].toUpperCase() + headWord.slice(1);
     return { rule: prettyRule, refs: [], tactic: cite };
   }
-  const parts = cite.split(/\s+/);
+  const parts = splitWhitespace(cite);
   const head = parts[0] || "Have";
   if (parts.length > 1) {
     const refs = parts
@@ -194,7 +166,7 @@ function looksLikeJustificationOnly(s: string, inScopeLabels: Set<string>): bool
   const low = s.toLowerCase();
   if (_BARE_TACTIC_WORDS.has(low)) return true;
   if (_TACTIC_PREFIXES.some((p) => low.startsWith(p))) return true;
-  const firstWord = low.split(/\s+/)[0] ?? "";
+  const firstWord = splitWhitespace(low)[0] ?? "";
   if (_FITCH_RULES.has(firstWord)) return true;
   // Bare comma-separated in-scope hypothesis labels, e.g. `hpq, hp`
   const toks = s.split(",").map((x) => x.trim()).filter(Boolean);
@@ -276,41 +248,38 @@ function parseInlineLineInput(
     }
   }
 
-  const mAssume = trimmed.match(/^(?:assume|hyp)\s+(?:([A-Za-z_][A-Za-z0-9_']*)\s*:\s*)?(.+)$/i);
-  if (mAssume) {
+  const parsedAssume = tryParseAssumePrefix(trimmed);
+  if (parsedAssume) {
     return {
       depth: Math.max(1, defaultDepth),
       role: "hypothesis",
-      label: mAssume[1] ?? existingCell?.label ?? "h",
-      formula: mAssume[2].trim(),
+      label: parsedAssume.label ?? existingCell?.label ?? "h",
+      formula: parsedAssume.formula,
       rule: "Hypothesis",
       refs: [],
       tactic: "",
     };
   }
 
-  let body = trimmed;
-  let hasExplicitCite = false;
-  let just = {
-    rule: existingCell ? existingCell.rule : "?",
-    refs: existingCell ? existingCell.refs : ([] as string[]),
-    tactic: existingCell ? existingCell.tactic : "sorry",
-  };
+  const { body: rawBody, citation } = splitTrailingCitation(trimmed);
+  const body = rawBody;
+  const hasExplicitCite = citation !== null;
+  const just =
+    citation !== null
+      ? parseJustificationSpec(citation)
+      : {
+          rule: existingCell ? existingCell.rule : "?",
+          refs: existingCell ? existingCell.refs : ([] as string[]),
+          tactic: existingCell ? existingCell.tactic : "sorry",
+        };
 
-  const mCite = trimmed.match(/^(.+?)\s*\[([^\]]*)\]?\s*$/);
-  if (mCite) {
-    body = mCite[1].trim();
-    hasExplicitCite = true;
-    just = parseJustificationSpec(mCite[2]);
-  }
-
-  const mLet = body.match(/^([A-Za-z_][A-Za-z0-9_']*)\s*:=\s*(.+)$/);
-  if (mLet) {
+  const splitLabel = splitTopLevelLabel(body);
+  if (splitLabel.kind === "let") {
     return {
       depth: defaultDepth,
       role: "let",
-      label: mLet[1],
-      formula: mLet[2].trim(),
+      label: splitLabel.label,
+      formula: splitLabel.rhs,
       rule: "Let",
       refs: [],
       tactic: hasExplicitCite && just.tactic ? just.tactic : "rfl",
@@ -318,13 +287,12 @@ function parseInlineLineInput(
   }
 
   const preservedRole = existingCell?.role === "goal" ? "goal" : "claim";
-  const mClaim = body.match(/^([A-Za-z_][A-Za-z0-9_']*)\s*:\s*(.+)$/);
-  if (mClaim && preservedRole !== "goal") {
+  if (splitLabel.kind === "claim" && preservedRole !== "goal") {
     return {
       depth: defaultDepth,
       role: "claim",
-      label: mClaim[1],
-      formula: mClaim[2].trim(),
+      label: splitLabel.label,
+      formula: splitLabel.rhs,
       rule: just.rule,
       refs: just.refs,
       tactic: just.tactic,
@@ -624,8 +592,7 @@ export function App() {
             : [...curCells, tempCell];
       }
 
-      const symMatch = rawText.match(/(?:MathWars\.([A-Za-z0-9_']*)|(int_[A-Za-z0-9_']*)|(nat_[A-Za-z0-9_']*))$/);
-      const symbolQuery = symMatch ? (symMatch[1] ?? symMatch[2] ?? symMatch[3] ?? "int_") : "";
+      const symbolQuery = extractTrailingSymbolQuery(rawText);
 
       const res = await probeRowDraft(
         {
@@ -730,9 +697,9 @@ export function App() {
           tactic: "",
           plotted: true,
         };
+        const parsedFormulaAst = parseFormulaToMathJson(parsed.formula ?? "");
         if (Array.isArray(gu) && unwrapMathJson(gu[0]) === "Implies" && gu.length === 3) {
-          const antFormula = mathJsonToFormula(gu[1]);
-          if ((parsed.formula ?? "").replace(/\s+/g, "") === antFormula.replace(/\s+/g, "")) {
+          if (mathJsonEquals(parsedFormulaAst, gu[1])) {
             const peeledGoal: SheetCell = {
               ...gCell,
               depth: subDepth,
@@ -749,8 +716,7 @@ export function App() {
           }
         }
         if (Array.isArray(gu) && unwrapMathJson(gu[0]) === "Not" && gu.length === 2) {
-          const innerFormula = mathJsonToFormula(gu[1]);
-          if ((parsed.formula ?? "").replace(/\s+/g, "") === innerFormula.replace(/\s+/g, "")) {
+          if (mathJsonEquals(parsedFormulaAst, gu[1])) {
             const botGoal: SheetCell = {
               ...gCell,
               depth: subDepth,
@@ -949,7 +915,7 @@ export function App() {
                   className="sequent-judgment-line"
                   dangerouslySetInnerHTML={{
                     __html: renderKatexInline(
-                      theoremSignatureToLatex(activeSequent.theorem_signature),
+                      activeSequent.signature_latex || activeSequent.theorem_signature,
                     ),
                   }}
                 />

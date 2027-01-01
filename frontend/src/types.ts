@@ -170,6 +170,7 @@ export interface SequentSummary {
   theorem_name: string;
   theorem_signature: string;
   signature_math_json: MathJson;
+  signature_latex?: string;
   challenge_sha256: string;
   repl_expression: string;
   solve_count?: number;

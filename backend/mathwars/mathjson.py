@@ -11,7 +11,7 @@ alongside:
 
 from __future__ import annotations
 
-import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
@@ -87,62 +87,40 @@ _MULTI_OPS: tuple[tuple[str, str], ...] = (
 
 _SINGLE_OPS = frozenset("+-*/^=<>↔→∧∨¬≤≥≠∣∈:")
 
-_LATEX_PRE_SUBS: tuple[tuple[str, str], ...] = (
-    (r"\leftrightarrow", " ↔ "),
-    (r"\iff", " ↔ "),
-    (r"\rightarrow", " → "),
-    (r"\implies", " → "),
-    (r"\to", " → "),
-    (r"\forall", " ∀ "),
-    (r"\exists", " ∃ "),
-    (r"\land", " ∧ "),
-    (r"\wedge", " ∧ "),
-    (r"\lor", " ∨ "),
-    (r"\vee", " ∨ "),
-    (r"\neg", " ¬ "),
-    (r"\lnot", " ¬ "),
-    (r"\leq", " ≤ "),
-    (r"\le", " ≤ "),
-    (r"\geq", " ≥ "),
-    (r"\ge", " ≥ "),
-    (r"\neq", " ≠ "),
-    (r"\ne", " ≠ "),
-    (r"\mid", " ∣ "),
-    (r"\cdot", " * "),
-    (r"\times", " * "),
-    (r"\in", " ∈ "),
-    (r"\mathbb{N}", " Nat "),
-    (r"\mathbb{Z}", " Int "),
-    (r"\mathbb{Q}", " Rat "),
-    (r"\mathbb{R}", " Real "),
-    (r"\bot", " False "),
-    (r"\top", " True "),
-    (r"\left", ""),
-    (r"\right", ""),
-)
-
-
-def _normalize_latex_wrappers(src: str) -> str:
-    s = src.strip()
-    if not s:
-        return ""
-    # Replace \frac{a}{b} and \sqrt{a} iteratively for simple nested LaTeX inputs
-    for _ in range(4):
-        next_s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", s)
-        next_s = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", next_s)
-        next_s = re.sub(r"\\text\{([^{}]*)\}", r"\1", next_s)
-        if next_s == s:
-            break
-        s = next_s
-    for k, v in _LATEX_PRE_SUBS:
-        s = s.replace(k, v)
-    s = s.replace("{", "(").replace("}", ")")
-    return s
+_LATEX_CMD_TOKENS: dict[str, tuple[str, str]] = {
+    "leftrightarrow": ("OP", "↔"),
+    "iff": ("OP", "↔"),
+    "rightarrow": ("OP", "→"),
+    "implies": ("OP", "→"),
+    "to": ("OP", "→"),
+    "forall": ("QUANT", "∀"),
+    "exists": ("QUANT", "∃"),
+    "land": ("OP", "∧"),
+    "wedge": ("OP", "∧"),
+    "lor": ("OP", "∨"),
+    "vee": ("OP", "∨"),
+    "neg": ("OP", "¬"),
+    "lnot": ("OP", "¬"),
+    "leq": ("OP", "≤"),
+    "le": ("OP", "≤"),
+    "geq": ("OP", "≥"),
+    "ge": ("OP", "≥"),
+    "neq": ("OP", "≠"),
+    "ne": ("OP", "≠"),
+    "mid": ("OP", "∣"),
+    "cdot": ("OP", "*"),
+    "times": ("OP", "*"),
+    "in": ("OP", "∈"),
+    "bot": ("SYM", "False"),
+    "top": ("SYM", "True"),
+    "pi": ("SYM", "Pi"),
+}
+_LATEX_IGNORED_CMDS = frozenset({"left", "right", "quad", "qquad", "displaystyle", "textstyle"})
+_LATEX_STRUCTURAL_CMDS = frozenset({"frac", "sqrt", "text", "mathrm", "operatorname", "mathbb"})
 
 
 def _tokenize(src: str) -> list[_Tok]:
-    s = _normalize_latex_wrappers(src)
-    s = s.replace("−", "-").replace("×", "*").replace("·", "*").replace("÷", "/")
+    s = src.strip().replace("−", "-").replace("×", "*").replace("·", "*").replace("÷", "/")
     out: list[_Tok] = []
     i = 0
     n = len(s)
@@ -161,11 +139,36 @@ def _tokenize(src: str) -> list[_Tok]:
                 break
         if matched_multi:
             continue
-        if ch in "([":
+        # Direct character-stream LaTeX command lexing (`\frac`, `\sqrt`, `\mathbb`, `\to`, ...)
+        if ch == "\\":
+            if i + 1 < n and not s[i + 1].isalpha():
+                # Spacing escapes `\,`, `\;`, `\!`, `\ ` or escaped braces `\{`, `\}`
+                i += 2
+                continue
+            start = i
+            i += 1
+            while i < n and s[i].isalpha():
+                i += 1
+            cmd = s[start + 1 : i]
+            if cmd in _LATEX_IGNORED_CMDS:
+                continue
+            if cmd in _LATEX_CMD_TOKENS:
+                tkind, tval = _LATEX_CMD_TOKENS[cmd]
+                out.append(_Tok(tkind, tval, start, i))
+                continue
+            if cmd in _LATEX_STRUCTURAL_CMDS:
+                out.append(_Tok("CMD", cmd, start, i))
+                continue
+            if cmd in _FUNC_HEAD_MAP or cmd in _KNOWN_FUNCTIONS:
+                out.append(_Tok("SYM", cmd, start, i))
+                continue
+            out.append(_Tok("SYM", cmd or "\\", start, i))
+            continue
+        if ch in "([{":
             out.append(_Tok("LP", ch, i, i + 1))
             i += 1
             continue
-        if ch in ")]":
+        if ch in ")]}":
             out.append(_Tok("RP", ch, i, i + 1))
             i += 1
             continue
@@ -470,14 +473,27 @@ class _MathJsonParser:
                 else:
                     lhs = self._wrap(["Divide", lhs, rhs], lo, self.peek().lo)
                 continue
-            # Lean-style juxtaposition function application: `MathWars.sumOdds n` or `f x`
             raw_l, _ = unwrap_mathjson(lhs)
-            if isinstance(raw_l, str) and raw_l not in _TYPE_SYMBOLS.values() and t.kind in ("SYM", "NUM", "LP"):
-                # Numeric * symbol implicit multiplication: `2a` -> Multiply
-                break
-            if isinstance(lhs, int) and t.kind == "SYM":
+            if isinstance(raw_l, (int, float)) and t.kind in ("SYM", "LP", "CMD"):
                 rhs = self.parse_power()
                 lhs = self._wrap(["Multiply", lhs, rhs], lo, self.peek().lo)
+                continue
+            if (
+                isinstance(raw_l, list)
+                and raw_l
+                and (
+                    t.kind == "LP"
+                    or (
+                        t.kind in ("SYM", "CMD")
+                        and raw_l[0] in ("Multiply", "Power", "Add", "Subtract", "Divide", "Sqrt")
+                    )
+                )
+            ):
+                rhs = self.parse_power()
+                if raw_l[0] == "Multiply" and not self.include_spans:
+                    lhs = ["Multiply", *raw_l[1:], rhs]
+                else:
+                    lhs = self._wrap(["Multiply", lhs, rhs], lo, self.peek().lo)
                 continue
             break
         return lhs
@@ -548,6 +564,28 @@ class _MathJsonParser:
 
     def parse_atom(self) -> MathJson:
         tok = self.peek()
+        if tok.kind == "CMD":
+            self.consume()
+            if tok.val == "frac":
+                num = self.parse_atom()
+                den = self.parse_atom()
+                return self._wrap(["Divide", num, den], tok.lo, self.peek().lo)
+            if tok.val == "sqrt":
+                arg = self.parse_atom()
+                return self._wrap(["Sqrt", arg], tok.lo, self.peek().lo)
+            if tok.val == "mathbb":
+                arg = self.parse_atom()
+                raw_arg, _ = unwrap_mathjson(arg)
+                bb_map = {
+                    "N": "NaturalNumbers",
+                    "Z": "Integers",
+                    "Q": "Rationals",
+                    "R": "RealNumbers",
+                }
+                return bb_map.get(str(raw_arg), str(raw_arg))
+            if tok.val in ("text", "mathrm", "operatorname"):
+                return self.parse_atom()
+            return tok.val
         if tok.kind == "NUM":
             self.consume()
             if "." in tok.val:
@@ -660,6 +698,175 @@ def sympy_to_mathjson(expr: Any) -> MathJson:
         head = _FUNC_HEAD_MAP.get(fname, fname)
         return [head, *[sympy_to_mathjson(a) for a in expr.args]]
     return expr_to_mathjson(str(expr))
+
+
+def mathjson_to_sympy(node: MathJson, symbols: Mapping[str, sp.Symbol] | None = None) -> sp.Expr:
+    """Lower a recursive-descent `MathJSON` algebraic AST directly into a SymPy expression (zero `eval`)."""
+    core, _ = unwrap_mathjson(node)
+    if isinstance(core, bool):
+        raise ValueError("Boolean literal is not an algebraic expression")
+    if isinstance(core, int):
+        return sp.Integer(core)
+    if isinstance(core, float):
+        return sp.Rational(str(core))
+    if isinstance(core, str):
+        if core == "Pi":
+            return sp.pi
+        if core == "ExponentialE":
+            return sp.E
+        if symbols and core in symbols:
+            return symbols[core]
+        if core in ("Nothing", "True", "False", *_CONST_LEAN):
+            raise ValueError(f"Non-algebraic symbol {core!r}")
+        return sp.Symbol(core, real=True)
+    if not isinstance(core, list) or not core:
+        raise ValueError("Invalid MathJSON expression")
+
+    head = str(core[0])
+    args = core[1:]
+    if head == "HasType" and len(args) == 2:
+        return mathjson_to_sympy(args[0], symbols)
+    if head == "Negate" and len(args) == 1:
+        return -mathjson_to_sympy(args[0], symbols)
+    if head == "Add":
+        return sp.Add(*[mathjson_to_sympy(a, symbols) for a in args])
+    if head == "Subtract" and len(args) == 2:
+        return mathjson_to_sympy(args[0], symbols) - mathjson_to_sympy(args[1], symbols)
+    if head == "Multiply":
+        return sp.Mul(*[mathjson_to_sympy(a, symbols) for a in args])
+    if head in ("Divide", "Rational") and len(args) == 2:
+        return mathjson_to_sympy(args[0], symbols) / mathjson_to_sympy(args[1], symbols)
+    if head == "Power" and len(args) == 2:
+        return mathjson_to_sympy(args[0], symbols) ** mathjson_to_sympy(args[1], symbols)
+    if head == "Sqrt" and len(args) == 1:
+        return sp.sqrt(mathjson_to_sympy(args[0], symbols))
+    unary_fn_map: dict[str, Any] = {
+        "Sin": sp.sin,
+        "Cos": sp.cos,
+        "Tan": sp.tan,
+        "Exp": sp.exp,
+        "Log": sp.log,
+        "Ln": sp.log,
+        "Abs": sp.Abs,
+        "Floor": sp.floor,
+        "Ceil": sp.ceiling,
+        "factorial": sp.factorial,
+    }
+    if head in unary_fn_map and len(args) == 1:
+        return unary_fn_map[head](mathjson_to_sympy(args[0], symbols))
+    raise ValueError(f"Unsupported algebraic operator {head!r}")
+
+
+# --- Structured Lean 4 Theorem Signature Parser & AST -> LaTeX Projection ---
+
+
+@dataclass(frozen=True)
+class SignatureBinder:
+    """One parsed `(x y : T)` or `{P Q : Prop}` binder from a Lean 4 theorem signature."""
+
+    implicit: bool
+    names: tuple[str, ...]
+    type_str: str
+    type_math_json: MathJson
+
+
+@dataclass(frozen=True)
+class ParsedSignature:
+    """Complete parsed Lean 4 theorem signature (`binders` + `goal_str` + `goal_math_json`)."""
+
+    binders: tuple[SignatureBinder, ...]
+    goal_str: str
+    goal_math_json: MathJson
+
+
+def _strip_trailing_assign_by(text: str) -> str:
+    """Strip any trailing top-level `:= ...` suffix using balanced delimiter tracking."""
+    depth = 0
+    s = text.strip()
+    for idx in range(len(s)):
+        ch = s[idx]
+        if ch in "([{⟨":
+            depth += 1
+        elif ch in ")]}⟩":
+            depth = max(0, depth - 1)
+        elif depth == 0 and s.startswith(":=", idx):
+            return s[:idx].strip()
+    return s
+
+
+def parse_lean_signature(signature: str) -> ParsedSignature:
+    """Parse `{P Q : Prop} (h : P ∧ (Q ∨ R)) : Goal` into `ParsedSignature` without regexes."""
+    s = _strip_trailing_assign_by(signature or "")
+    depth = 0
+    goal_colon = -1
+    for idx, ch in enumerate(s):
+        if ch in "([{⟨":
+            depth += 1
+        elif ch in ")]}⟩":
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            goal_colon = idx
+            break
+    binders_str = s[:goal_colon] if goal_colon >= 0 else ""
+    goal_str = s[goal_colon + 1 :].strip() if goal_colon >= 0 else s
+
+    binders: list[SignatureBinder] = []
+    n = len(binders_str)
+    i = 0
+    while i < n:
+        ch = binders_str[i]
+        if ch not in "({":
+            i += 1
+            continue
+        implicit = ch == "{"
+        close_ch = "}" if implicit else ")"
+        sub_depth = 0
+        j = i
+        colon_pos = -1
+        while j < n:
+            c = binders_str[j]
+            if c in "([{⟨":
+                sub_depth += 1
+            elif c in ")]}⟩":
+                sub_depth -= 1
+                if sub_depth == 0 and c == close_ch:
+                    break
+            elif c == ":" and sub_depth == 1 and colon_pos < 0:
+                colon_pos = j
+            j += 1
+        if colon_pos > i + 1 and j < n:
+            names_tuple = tuple(nm.strip() for nm in binders_str[i + 1 : colon_pos].split() if nm.strip())
+            typ_s = binders_str[colon_pos + 1 : j].strip()
+            if names_tuple and typ_s:
+                binders.append(
+                    SignatureBinder(
+                        implicit=implicit,
+                        names=names_tuple,
+                        type_str=typ_s,
+                        type_math_json=expr_to_mathjson(typ_s),
+                    )
+                )
+        i = j + 1
+
+    goal_mj = expr_to_mathjson(goal_str) if goal_str else "Nothing"
+    return ParsedSignature(binders=tuple(binders), goal_str=goal_str, goal_math_json=goal_mj)
+
+
+def signature_to_latex(signature: str) -> str:
+    """Project a Lean 4 theorem signature into KaTeX LaTeX strictly from its parsed `MathJSON` ASTs."""
+    parsed = parse_lean_signature(signature)
+    parts: list[str] = []
+    for b in parsed.binders:
+        names_tex = r"\,".join(mathjson_to_latex(nm) for nm in b.names)
+        typ_tex = mathjson_to_latex(b.type_math_json)
+        if b.implicit:
+            parts.append(rf"\{{{names_tex} : {typ_tex}\}}")
+        else:
+            parts.append(f"({names_tex} : {typ_tex})")
+    goal_tex = mathjson_to_latex(parsed.goal_math_json)
+    if parts:
+        return r"\;".join(parts) + rf" \vdash {goal_tex}"
+    return rf"\vdash {goal_tex}"
 
 
 # --- Projections: MathJSON -> LaTeX / Lean 4 / Fitch ---
@@ -993,6 +1200,9 @@ def eval_mathjson_exact(
     head = str(core[0])
     args = core[1:]
 
+    if head == "HasType" and len(args) == 2:
+        return eval_mathjson_exact(args[0], env, quant_grid=quant_grid)
+
     if head == "Rational" and len(args) == 2:
         p = eval_mathjson_exact(args[0], env, quant_grid=quant_grid)
         q = eval_mathjson_exact(args[1], env, quant_grid=quant_grid)
@@ -1193,14 +1403,28 @@ def parse_lean_unsolved_goals_to_beam(raw_text: str) -> dict[str, Any]:
     text = (raw_text or "").strip()
     if not text:
         return {"goals": []}
-    cleaned = re.sub(r"^unsolved goals\s*", "", text, flags=re.IGNORECASE).strip()
+    if text.lower().startswith("unsolved goals"):
+        cleaned = text[len("unsolved goals") :].strip()
+    else:
+        cleaned = text
     if not cleaned:
         return {"goals": []}
 
-    blocks = re.split(r"\n\s*\n", cleaned)
+    blocks: list[list[str]] = []
+    cur_block: list[str] = []
+    for raw_ln in cleaned.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            if cur_block:
+                blocks.append(cur_block)
+                cur_block = []
+        else:
+            cur_block.append(s)
+    if cur_block:
+        blocks.append(cur_block)
+
     goals: list[dict[str, Any]] = []
-    for blk in blocks:
-        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+    for lines in blocks:
         if not lines:
             continue
         user_name: str | None = None

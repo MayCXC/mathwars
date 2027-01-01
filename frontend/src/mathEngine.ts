@@ -1,3 +1,4 @@
+import { containsIdentifierChars, sanitizeDomId } from "./formulaParser";
 import type { MathJson, SheetCell, TheoryRule } from "./types";
 
 export function unwrapMathJson(node: MathJson): MathJson {
@@ -30,7 +31,7 @@ export function withMathJsonId(node: MathJson, id: string): MathJson {
 
 /** Stamp deterministic intrinsic node IDs onto every AST node in a cell (matching `Expr.id` in `graspable-math.tsx`) so subterms keep unique identity across structural rewrites without path collisions. */
 export function stampCellIntrinsicIds(cell: SheetCell): SheetCell {
-  const safeCell = cell.id.replace(/[^A-Za-z0-9_-]/g, "_");
+  const safeCell = sanitizeDomId(cell.id, true, "_");
   let seq = 0;
   const stamp = (node: MathJson): MathJson => {
     const existing = getExplicitMathJsonId(node);
@@ -93,6 +94,7 @@ const PREC: Record<string, number> = {
   GreaterEqual: 40,
   Divides: 40,
   Element: 40,
+  HasType: 12,
   Add: 50,
   Subtract: 50,
   Multiply: 60,
@@ -117,6 +119,7 @@ const INFIX_LEAN: Record<string, string> = {
   GreaterEqual: "≥",
   Divides: "∣",
   Element: "∈",
+  HasType: ":",
   And: "∧",
   Or: "∨",
   Implies: "→",
@@ -251,6 +254,9 @@ export function evalMathJsonReal(
     return typeof v === "number" ? v * v + v + 41 : null;
   }
 
+  if (head === "HasType" && args.length === 2) {
+    return evalMathJsonReal(args[0], env);
+  }
   if (head === "Negate" && args.length === 1) {
     const v = evalMathJsonReal(args[0], env);
     return typeof v === "number" ? -v : null;
@@ -450,7 +456,7 @@ export function isFitchVisible(cells: SheetCell[], fromIdx: number, atIdx: numbe
 export function makeNodeId(cellId: string, path: number[], rawNode?: MathJson): string {
   const explicit = rawNode !== undefined ? getExplicitMathJsonId(rawNode) : null;
   if (explicit) return explicit;
-  const safeCell = cellId.replace(/[^A-Za-z0-9_-]/g, "_");
+  const safeCell = sanitizeDomId(cellId, true, "_");
   return path.length === 0 ? `node-${safeCell}-root` : `node-${safeCell}-${path.join("-")}`;
 }
 
@@ -499,7 +505,7 @@ export function replaceAtPath(root: MathJson, path: number[], replacement: MathJ
 }
 
 function deterministicCellId(prefix: string, cells: SheetCell[], tag: string): string {
-  const clean = tag.replace(/[^A-Za-z0-9_]/g, "");
+  const clean = sanitizeDomId(tag, false, "");
   return `${prefix}${cells.length}_${clean}`;
 }
 
@@ -889,13 +895,28 @@ export function computeRootConnectiveAction(
         const raw = idx === 0 ? wx : wy;
         return v.sort === "NaturalNumbers" ? Math.max(0, raw) : raw;
       });
-      const bindings = new Map<string, MathJson>();
-      vars.forEach((v, idx) => bindings.set(v.name, vals[idx]));
-      const instMj = substitutePattern(u[2], bindings);
-      let instFormula = mathJsonToFormula(instMj);
-      if (vars.some((v) => v.sort === "Integers") && !/[a-zA-Z_]/.test(instFormula)) {
-        instFormula = instFormula.replace(/(-?\d+)/, "($1 : Int)");
-      }
+      const rawBindings = new Map<string, MathJson>();
+      vars.forEach((v, idx) => rawBindings.set(v.name, vals[idx]));
+      const rawInstMj = substitutePattern(u[2], rawBindings);
+      const needsTypedIntAst =
+        vars.some((v) => v.sort === "Integers") &&
+        !containsIdentifierChars(mathJsonToFormula(rawInstMj));
+      const instMj = needsTypedIntAst
+        ? (() => {
+            const typedBindings = new Map<string, MathJson>();
+            let markedFirstInt = false;
+            vars.forEach((v, idx) => {
+              if (!markedFirstInt && v.sort === "Integers") {
+                markedFirstInt = true;
+                typedBindings.set(v.name, ["HasType", vals[idx], "Integers"]);
+              } else {
+                typedBindings.set(v.name, vals[idx]);
+              }
+            });
+            return substitutePattern(u[2], typedBindings);
+          })()
+        : rawInstMj;
+      const instFormula = mathJsonToFormula(instMj);
       const ref = cell.label || cell.id;
       const argsLean = vals.map((n) => (n < 0 ? `(${n})` : `${n}`)).join(" ");
       const instCell = makeSyntheticCell({

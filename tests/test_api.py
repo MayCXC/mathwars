@@ -479,3 +479,64 @@ def test_unified_sequent_persistence_aggregates_and_fitch_scope_compilation(tmp_
     comp_sub = sheet_to_lean(s_closed_sub)
     assert "have sub_s_ha : (P) → (Q) := by" in comp_sub.tactic_body
     assert "exact sub_s_ha hp" in comp_sub.tactic_body
+
+
+def test_zero_regex_ueyama_compiler_invariants() -> None:
+    """Enforce zero regexes across backend & frontend and test recursive-descent/lexer edge cases."""
+    import ast as py_ast
+    from pathlib import Path
+
+    from mathwars.cas import evaluate_algebra_repl
+    from mathwars.lean_kernel import static_check_proof_body
+    from mathwars.mathjson import expr_to_mathjson, mathjson_to_latex, signature_to_latex
+    from mathwars.sheet import parse_homoiconic_fitch
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. Zero `import re` across `backend/mathwars/*.py`
+    for py_file in (repo_root / "backend" / "mathwars").glob("*.py"):
+        tree = py_ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in py_ast.walk(tree):
+            if isinstance(node, py_ast.Import):
+                assert all(alias.name != "re" for alias in node.names), f"`import re` forbidden in {py_file}"
+            elif isinstance(node, py_ast.ImportFrom):
+                assert node.module != "re", f"`from re import ...` forbidden in {py_file}"
+
+    # 2. Zero regex methods/constructors across `frontend/src/*.ts{,x}`
+    forbidden_ts = ("RegExp(", ".match(", ".matchAll(", ".test(")
+    for ts_file in [
+        *(repo_root / "frontend" / "src").glob("*.ts"),
+        *(repo_root / "frontend" / "src").glob("*.tsx"),
+    ]:
+        src = ts_file.read_text(encoding="utf-8")
+        for pat in forbidden_ts:
+            assert pat not in src, f"Regex call {pat!r} forbidden in {ts_file}"
+
+    # 3. Arbitrary-depth (>4 levels) recursive-descent LaTeX `\frac` & `\sqrt` parsing
+    deep_tex = r"\frac{\frac{1 + \frac{a}{\frac{b}{c + \frac{d}{e}}}}{x}}{\sqrt{y + \sqrt{z}}}"
+    deep_ast = expr_to_mathjson(deep_tex)
+    assert isinstance(deep_ast, list) and deep_ast[0] == "Divide"
+    assert r"\frac" in mathjson_to_latex(deep_ast) and r"\sqrt" in mathjson_to_latex(deep_ast)
+
+    # 4. Nested Lean 4 `/- ... -/` block comments & string literals handled cleanly by `tokenize_lean`
+    nested_comment_proof = (
+        '  /- outer /- sorry admit unsafe -/ still inside comment -/\n  have _s : String := "sorry"\n  exact hp'
+    )
+    assert static_check_proof_body(nested_comment_proof, allow_sorry=False) == []
+    assert any("sorry" in e for e in static_check_proof_body("  /- closed -/\n  sorry", allow_sorry=False))
+
+    # 5. AST-projected `signature_latex` handles nested-parenthesis premises without string mangling
+    sig_tex = signature_to_latex("{P Q R : Prop} (h : P ∧ (Q ∨ R)) : (P ∧ Q) ∨ (P ∧ R)")
+    assert r"\vdash" in sig_tex and r"\land" in sig_tex and r"\lor" in sig_tex
+
+    # 6. Unified `expr_to_mathjson -> mathjson_to_sympy` CAS (zero `eval` / `sympy_parser`)
+    cas_res = evaluate_algebra_repl("(a - b)(a + b) = a^2 - b^2")
+    assert cas_res["lattice"] == "proved" and cas_res["counterexample"] is None
+
+    # 7. Balanced trailing `[Rule]` citation scanner preserves `[...]` inside formulas
+    parsed_sheet = parse_homoiconic_fitch(
+        "1 | h1 : f(a) = b [Hypothesis]\n2 | h2 : f(a) = b [Reit h1]",
+        theorem_name="t_row",
+        theorem_signature="(a b : Int) : True",
+    )
+    assert len(parsed_sheet.cells) == 2 and parsed_sheet.cells[1].rule == "Reit"

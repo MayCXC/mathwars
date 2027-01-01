@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import re
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Literal
@@ -24,9 +23,9 @@ from .fitch import (
     FitchLine,
     FitchScope,
     fitch_to_lean,
-    iter_lean_binders,
     lean_to_fitch,
 )
+from .lean_lexer import is_lean_ident, parse_num_literal
 from .mathjson import (
     MathJson,
     UndecidableTermError,
@@ -36,6 +35,7 @@ from .mathjson import (
     mathjson_to_latex,
     mathjson_to_lean,
     negate_mathjson,
+    parse_lean_signature,
     unwrap_mathjson,
 )
 
@@ -393,26 +393,10 @@ class Sheet:
 
 # --- Pass 1: Conversions (Lean 4 <-> FitchScope <-> Flat Sheet <-> Homoiconic Fitch Text) ---
 
-_SIG_BINDER_RE = re.compile(r"[\(\{]([^()\{\}:]+?)\s*:\s*([^()\{\}]+?)[\)\}]")
-
 
 def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
     """Decompose Lean theorem binders into Fitch 1952 Flagged `domain` cells vs `hypothesis` cells."""
-    s = (signature or "").strip()
-    depth = 0
-    goal_colon = -1
-    for idx, ch in enumerate(s):
-        if ch in "([{⟨":
-            depth += 1
-        elif ch in ")]}⟩":
-            depth = max(0, depth - 1)
-        elif ch == ":" and depth == 0:
-            goal_colon = idx
-            break
-    binders_str = s[:goal_colon] if goal_colon >= 0 else ""
-    goal_str = s[goal_colon + 1 :].strip() if goal_colon >= 0 else s
-    goal_str = re.sub(r":=\s*by.*$", "", goal_str).strip()
-
+    parsed = parse_lean_signature(signature)
     cells: list[Cell] = []
     d_idx = 0
     h_idx = 0
@@ -427,12 +411,11 @@ def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
         "ℝ": ("RealNumbers", -4, 4, 17),
         "Prop": ("Booleans", 0, 1, 2),
     }
-    for names_raw, typ in iter_lean_binders(binders_str):
-        names = [n.strip() for n in names_raw.split() if n.strip()]
-        typ = typ.strip()
+    for binder in parsed.binders:
+        typ = binder.type_str.strip()
         if typ in sort_map:
             sort_name, lo, hi, n_items = sort_map[typ]
-            for nm in names:
+            for nm in binder.names:
                 d_idx += 1
                 c = Cell(
                     id=f"d{d_idx}",
@@ -447,7 +430,7 @@ def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
                 c.refresh_projections()
                 cells.append(c)
         else:
-            for nm in names:
+            for nm in binder.names:
                 h_idx += 1
                 c = Cell(
                     id=f"h{h_idx}",
@@ -462,7 +445,7 @@ def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
                 )
                 c.refresh_projections()
                 cells.append(c)
-    return cells, goal_str
+    return cells, parsed.goal_str
 
 
 def assign_row_plot_colors(sheet: Sheet) -> None:
@@ -760,8 +743,102 @@ def format_homoiconic_fitch(sheet: Sheet) -> str:
     return "\n".join(lines)
 
 
-_FITCH_LINE_RE = re.compile(r"^\s*(?:\d+\s+)?((?:\|\s*)+)(.+?)(?:\s+\[([^\]]+)\])?\s*$")
-_DOMAIN_CELL_RE = re.compile(r"^\[([A-Za-z_][A-Za-z0-9_']*)\s*:\s*([A-Za-zℕℤℚℝ]+)\s*(?:∈|in)\s*(-?\d+)\.\.(-?\d+)\]$")
+def _scan_fitch_row_line(raw_ln: str) -> tuple[int, str, str] | None:
+    """Scan `1 | | body [cite]` via character-level bar & balanced-bracket parsing (zero regexes)."""
+    n = len(raw_ln)
+    i = 0
+    while i < n and raw_ln[i].isspace():
+        i += 1
+    num_start = i
+    while i < n and raw_ln[i].isdigit():
+        i += 1
+    if i > num_start and i < n and raw_ln[i].isspace():
+        while i < n and raw_ln[i].isspace():
+            i += 1
+    else:
+        i = num_start
+
+    bars = 0
+    while i < n and raw_ln[i] == "|":
+        bars += 1
+        i += 1
+        while i < n and raw_ln[i].isspace():
+            i += 1
+    if bars == 0:
+        return None
+
+    rest = raw_ln[i:].strip()
+    if not rest:
+        return None
+
+    body_raw = rest
+    cite_raw = "Have"
+    if rest.endswith("]"):
+        bdepth = 0
+        open_pos = -1
+        for j in range(len(rest) - 1, -1, -1):
+            if rest[j] == "]":
+                bdepth += 1
+            elif rest[j] == "[":
+                bdepth -= 1
+                if bdepth == 0:
+                    open_pos = j
+                    break
+        if open_pos > 0:
+            body_raw = rest[:open_pos].strip()
+            cite_raw = rest[open_pos + 1 : -1].strip() or "Have"
+
+    return max(0, bars - 1), body_raw, cite_raw
+
+
+def _try_parse_domain_bracket(body_raw: str) -> tuple[str, str, int, int] | None:
+    """Parse `[x : Int ∈ -4..4]` or `[x : Int in -4..4]` without regular expressions."""
+    if not (body_raw.startswith("[") and body_raw.endswith("]")):
+        return None
+    inner = body_raw[1:-1].strip()
+    if ":" not in inner or ".." not in inner:
+        return None
+    vname, rhs = inner.split(":", 1)
+    vname = vname.strip()
+    if not is_lean_ident(vname):
+        return None
+    rhs = rhs.strip()
+    if "∈" in rhs:
+        s_raw, rng = rhs.split("∈", 1)
+    elif " in " in rhs:
+        s_raw, rng = rhs.split(" in ", 1)
+    else:
+        return None
+    s_raw = s_raw.strip()
+    lo_s, hi_s = rng.strip().split("..", 1)
+    lo_v = parse_num_literal(lo_s)
+    hi_v = parse_num_literal(hi_s)
+    if not isinstance(lo_v, int) or not isinstance(hi_v, int):
+        return None
+    return vname, s_raw, lo_v, hi_v
+
+
+def _split_top_level_label(body_raw: str) -> tuple[str, str, str]:
+    """Split `label := expr` or `label : expr` at delimiter depth 0 when `label` is a valid identifier."""
+    depth = 0
+    n = len(body_raw)
+    for i, ch in enumerate(body_raw):
+        if ch in "([{⟨":
+            depth += 1
+        elif ch in ")]}⟩":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if body_raw.startswith(":=", i):
+                lhs = body_raw[:i].strip()
+                if is_lean_ident(lhs):
+                    return "let", lhs, body_raw[i + 2 :].strip()
+                break
+            if ch == ":" and not (i + 1 < n and body_raw[i + 1] == "="):
+                lhs = body_raw[:i].strip()
+                if is_lean_ident(lhs):
+                    return "claim", lhs, body_raw[i + 1 :].strip()
+                break
+    return "claim", "", body_raw
 
 
 def parse_homoiconic_fitch(
@@ -787,16 +864,14 @@ def parse_homoiconic_fitch(
         s = raw_ln.strip()
         if not s or s.startswith(("--", "+-", "─")):
             continue
-        m = _FITCH_LINE_RE.match(raw_ln)
-        if not m:
+        scanned = _scan_fitch_row_line(raw_ln)
+        if scanned is None:
             continue
-        bars_str, body_raw, cite_raw = m.group(1), m.group(2).strip(), (m.group(3) or "Have").strip()
-        depth = max(0, bars_str.count("|") - 1)
+        depth, body_raw, cite_raw = scanned
 
-        m_dom = _DOMAIN_CELL_RE.match(body_raw)
-        if m_dom:
-            vname, s_raw, lo_s, hi_s = m_dom.group(1), m_dom.group(2), m_dom.group(3), m_dom.group(4)
-            lo_i, hi_i = int(lo_s), int(hi_s)
+        dom_parsed = _try_parse_domain_bracket(body_raw)
+        if dom_parsed is not None:
+            vname, s_raw, lo_i, hi_i = dom_parsed
             c = Cell(
                 id=f"d{idx}",
                 depth=depth,
@@ -817,20 +892,8 @@ def parse_homoiconic_fitch(
             cells.append(c)
             continue
 
-        label = ""
-        role: CellRole = "claim"
-        formula = body_raw
-        if ":=" in body_raw:
-            lhs, rhs = body_raw.split(":=", 1)
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_']*$", lhs.strip()):
-                label = lhs.strip()
-                formula = rhs.strip()
-                role = "let"
-        elif ":" in body_raw:
-            lhs, rhs = body_raw.split(":", 1)
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_']*$", lhs.strip()):
-                label = lhs.strip()
-                formula = rhs.strip()
+        parsed_role, label, formula = _split_top_level_label(body_raw)
+        role: CellRole = "let" if parsed_role == "let" else "claim"
 
         rule = cite_raw
         refs: list[str] = []
@@ -1324,12 +1387,9 @@ def parse_level2_op(raw_op: str | list[Any]) -> list[Any]:
             out.append(True)
         elif tok.lower() == "false":
             out.append(False)
-        elif re.match(r"^-?\d+$", tok):
-            out.append(int(tok))
-        elif re.match(r"^-?\d+\.\d+$", tok):
-            out.append(float(tok))
         else:
-            out.append(tok)
+            num_val = parse_num_literal(tok)
+            out.append(num_val if num_val is not None else tok)
     return out
 
 

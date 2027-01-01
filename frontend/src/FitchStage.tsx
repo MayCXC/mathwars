@@ -16,6 +16,7 @@ import {
   stripIntrinsicIds,
   type SubformulaOccurrence,
 } from "./mathEngine";
+import { replaceTrailingSymbolToken, upsertTrailingCitationTactic } from "./formulaParser";
 import { layoutMathBox } from "./mathSvgLayout";
 import type {
   BeamGoal,
@@ -225,17 +226,11 @@ function HostedRowEditor({
   }, [text, curDepth]);
 
   const applyTryThis = (suggestion: string) => {
-    const cleanTac = suggestion.trim();
-    if (/\[[^\]]*\]\s*$/.test(text)) {
-      setText(text.replace(/\[([^\]:]+)(?::[^\]]*)?\]\s*$/, `[$1: ${cleanTac}]`));
-    } else {
-      setText(`${text.trim()} [Have: ${cleanTac}]`);
-    }
+    setText(upsertTrailingCitationTactic(text, suggestion.trim()));
   };
 
   const applySymbol = (symName: string) => {
-    const next = text.replace(/(?:MathWars\.[A-Za-z0-9_']*|[A-Za-z0-9_']+)$/, symName);
-    setText(next === text ? `${text} ${symName}` : next);
+    setText(replaceTrailingSymbolToken(text, symName));
   };
 
   const ceEntries = Object.entries(feedback.counterexample ?? {});

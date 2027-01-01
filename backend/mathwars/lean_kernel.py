@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +35,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .lean_lexer import (
+    has_lean_ident_token,
+    parse_lean_declarations,
+    sanitize_ascii_ident,
+    tokenize_lean,
+)
 from .mathjson import enrich_beam_proof_state, parse_lean_unsolved_goals_to_beam
 
 ALLOWED_AXIOMS: frozenset[str] = frozenset(
@@ -46,24 +51,15 @@ ALLOWED_AXIOMS: frozenset[str] = frozenset(
     }
 )
 
-_FORBIDDEN_PROOF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("sorry", re.compile(r"\bsorry\b")),
-    ("admit", re.compile(r"\badmit\b")),
-    ("axiom", re.compile(r"\baxiom\b")),
-    ("unsafe", re.compile(r"\bunsafe\b")),
-    ("implemented_by", re.compile(r"\bimplemented_by\b")),
-    ("extern", re.compile(r"\bextern\b")),
-    ("native_decide", re.compile(r"\bnative_decide\b")),
-    ("meta/IO", re.compile(r"(?:#eval|#reduce|\bIO\.|\brun_cmd\b|\bset_option\s+debug)")),
+_FORBIDDEN_IDENT_TOKENS: tuple[str, ...] = (
+    "sorry",
+    "admit",
+    "axiom",
+    "unsafe",
+    "implemented_by",
+    "extern",
+    "native_decide",
 )
-
-_DIAG_RE = re.compile(
-    r"^(?P<file>[^:\n]+):(?P<line>\d+):(?P<col>\d+):\s*(?P<severity>error|warning|info):\s*(?P<msg>.*)$"
-)
-_AXIOMS_RE = re.compile(r"depends on axioms:\s*\[([^\]]*)\]")
-_TRY_THIS_RE = re.compile(r"Try this:\s*(?:\n\s*)?([^\n]+)")
-_DECL_RE = re.compile(r"^(?:theorem|def|abbrev)\s+([A-Za-z0-9_'.]+)\s*(.+?)\s*:=", re.MULTILINE)
-_SAFE_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
 @dataclass(frozen=True)
@@ -169,19 +165,39 @@ def find_lean_binaries() -> tuple[str | None, str | None, str | None]:
 
 
 def static_check_proof_body(tactic_body: str, *, allow_sorry: bool = False) -> list[str]:
-    """Fast static pre-check blocking escape hatches before invoking Lean."""
-    cleaned = re.sub(r"/-.*?-/", "", tactic_body or "", flags=re.DOTALL)
-    cleaned = re.sub(r"--[^\n]*", "", cleaned)
-    errors: list[str] = []
-    if not cleaned.strip():
-        return ["Proof body is empty."]
-    if len(tactic_body) > 16_000:
+    """Fast token-stream pre-check (`tokenize_lean`) blocking escape hatches before invoking Lean."""
+    if len(tactic_body or "") > 16_000:
         return ["Proof body exceeds 16,000 character limit."]
-    for label, pat in _FORBIDDEN_PROOF_PATTERNS:
+    toks = tokenize_lean(tactic_body or "")
+    if not toks:
+        return ["Proof body is empty."]
+
+    present_idents = {t.val for t in toks if t.kind == "IDENT"}
+    errors: list[str] = []
+    for label in _FORBIDDEN_IDENT_TOKENS:
         if allow_sorry and label == "sorry":
             continue
-        if pat.search(cleaned):
+        if label in present_idents:
             errors.append(f"Forbidden construct in proof body: `{label}`.")
+
+    has_meta_io = False
+    for idx, t in enumerate(toks):
+        if t.kind == "CMD" and t.val in ("#eval", "#reduce"):
+            has_meta_io = True
+            break
+        if t.kind == "IDENT" and (t.val == "run_cmd" or t.val.startswith("IO.")):
+            has_meta_io = True
+            break
+        if (
+            t.kind == "IDENT"
+            and t.val == "set_option"
+            and idx + 1 < len(toks)
+            and toks[idx + 1].val.startswith("debug")
+        ):
+            has_meta_io = True
+            break
+    if has_meta_io:
+        errors.append("Forbidden construct in proof body: `meta/IO`.")
     return errors
 
 
@@ -372,7 +388,7 @@ class LeanKernelVerifier:
         """Ensure immutable `MathWarsLib/Sequents/<theorem>.lean` (`:= by sorry`) is synced once."""
         if not self.lean_env_dir.is_dir():
             return None
-        safe_name = _SAFE_IDENT_RE.sub("_", theorem_name or "sequent") or "sequent"
+        safe_name = sanitize_ascii_ident(theorem_name or "sequent") or "sequent"
         rel_path = f"MathWarsLib/Sequents/{safe_name}.lean"
         abs_path = self.lean_env_dir / rel_path
         expected_src, sorry_line_0, sorry_col_0 = assemble_sequent_baseline_source(
@@ -528,11 +544,7 @@ class LeanKernelVerifier:
             ):
                 if mod_file.is_file():
                     src = mod_file.read_text(encoding="utf-8")
-                    for m in _DECL_RE.finditer(src):
-                        nm = m.group(1).strip()
-                        sig = " ".join(m.group(2).split())
-                        full_nm = nm if nm.startswith("MathWars.") else f"{ns_prefix}{nm}"
-                        syms.append({"name": full_nm, "signature": sig})
+                    syms.extend(parse_lean_declarations(src, namespace_prefix=ns_prefix))
             self._cached_static_symbols = syms
         return self._cached_static_symbols
 
@@ -844,7 +856,7 @@ class LeanKernelVerifier:
             env = self._clean_lean_env()
             root_arg = str(self.lean_env_dir)
             col0_seq, stripped_sorry = _strip_trailing_open_sorry(_normalize_tactic_seq_col0(tactic_body))
-            has_any_sorry = stripped_sorry or bool(re.search(r"\bsorry\b", col0_seq))
+            has_any_sorry = stripped_sorry or has_lean_ident_token(col0_seq, "sorry")
             focus_fitch_id = line_to_fitch_id.get(focus_body_line) if focus_body_line is not None else None
 
             for attempt in range(2):
@@ -988,9 +1000,9 @@ class LeanKernelVerifier:
 
                     if f"'{theorem_name}' does not depend on any axioms" in msg:
                         continue
-                    m_ax = _AXIOMS_RE.search(msg)
-                    if m_ax:
-                        axioms.extend([tok.strip() for tok in m_ax.group(1).split(",") if tok.strip()])
+                    parsed_ax = _extract_axioms_list(msg)
+                    if parsed_ax is not None:
+                        axioms.extend(parsed_ax)
                         continue
 
                     if "unsolved goals" in msg:
@@ -1020,9 +1032,9 @@ class LeanKernelVerifier:
                 goal_summary = "\n\n".join(goal_chunks)[:1600]
                 proof_state = parse_lean_unsolved_goals_to_beam(goal_summary)
 
-                cleaned_body = re.sub(r"/-.*?-/", "", tactic_body or "", flags=re.DOTALL)
-                cleaned_body = re.sub(r"--[^\n]*", "", cleaned_body)
-                uses_sorry = any("sorry" in ax.lower() for ax in axioms) or bool(re.search(r"\bsorry\b", cleaned_body))
+                uses_sorry = any("sorry" in ax.lower() for ax in axioms) or has_lean_ident_token(
+                    tactic_body or "", "sorry"
+                )
                 bad_axioms = [ax for ax in axioms if ax not in ALLOWED_AXIOMS]
                 if allow_sorry:
                     bad_axioms = [ax for ax in bad_axioms if "sorry" not in ax.lower()]
@@ -1176,9 +1188,7 @@ class LeanKernelVerifier:
             line_to_fitch_id=line_to_fitch_id or {},
         )
 
-        cleaned_body = re.sub(r"/-.*?-/", "", tactic_body or "", flags=re.DOTALL)
-        cleaned_body = re.sub(r"--[^\n]*", "", cleaned_body)
-        uses_sorry = any("sorry" in ax.lower() for ax in axioms) or bool(re.search(r"\bsorry\b", cleaned_body))
+        uses_sorry = any("sorry" in ax.lower() for ax in axioms) or has_lean_ident_token(tactic_body or "", "sorry")
         bad_axioms = [ax for ax in axioms if ax not in ALLOWED_AXIOMS]
         if allow_sorry:
             bad_axioms = [ax for ax in bad_axioms if "sorry" not in ax.lower()]
@@ -1219,13 +1229,56 @@ class LeanKernelVerifier:
         )
 
 
+def _extract_axioms_list(text: str) -> list[str] | None:
+    """Extract `[ax1, ax2]` from Lean `#print axioms` message (`depends on axioms: [...]`)."""
+    marker = "depends on axioms:"
+    idx = (text or "").find(marker)
+    if idx < 0:
+        return None
+    lb = text.find("[", idx + len(marker))
+    if lb < 0:
+        return None
+    rb = text.find("]", lb + 1)
+    if rb < 0:
+        return None
+    return [tok.strip() for tok in text[lb + 1 : rb].split(",") if tok.strip()]
+
+
 def _extract_try_this(text: str) -> list[str]:
     out: list[str] = []
-    for m in _TRY_THIS_RE.finditer(text or ""):
-        cand = m.group(1).strip()
+    src = text or ""
+    marker = "Try this:"
+    pos = 0
+    while True:
+        idx = src.find(marker, pos)
+        if idx < 0:
+            break
+        after = src[idx + len(marker) :].lstrip(" \t")
+        if after.startswith("\n"):
+            after = after[1:].lstrip(" \t")
+        nl = after.find("\n")
+        cand = (after[:nl] if nl >= 0 else after).strip()
         if cand and cand not in out:
             out.append(cand)
+        pos = idx + len(marker)
     return out
+
+
+def _match_text_diag_header(line: str) -> tuple[int, int, str, str] | None:
+    """Match `<file>:<line>:<col>: <error|warning|info>: <msg>` without regular expressions."""
+    for sev in ("error", "warning", "info"):
+        needle = f": {sev}:"
+        idx = line.find(needle)
+        if idx < 0:
+            needle = f":{sev}:"
+            idx = line.find(needle)
+        if idx > 0:
+            prefix = line[:idx]
+            parts = prefix.rsplit(":", 2)
+            if len(parts) == 3 and parts[1].strip().isdigit() and parts[2].strip().isdigit():
+                msg = line[idx + len(needle) :].strip()
+                return int(parts[1].strip()), int(parts[2].strip()), sev, msg
+    return None
 
 
 def _parse_lean_json_or_text(
@@ -1263,9 +1316,9 @@ def _parse_lean_json_or_text(
 
                     if f"'{theorem_name}' does not depend on any axioms" in data:
                         continue
-                    m_ax = _AXIOMS_RE.search(data)
-                    if m_ax:
-                        axioms.extend([tok.strip() for tok in m_ax.group(1).split(",") if tok.strip()])
+                    parsed_ax = _extract_axioms_list(data)
+                    if parsed_ax is not None:
+                        axioms.extend(parsed_ax)
                         continue
 
                     if "unsolved goals" in data:
@@ -1310,16 +1363,14 @@ def _parse_text_diagnostics(
     out: list[KernelDiagnostic] = []
     i = 0
     while i < len(lines):
-        m = _DIAG_RE.match(lines[i])
-        if not m:
+        hdr = _match_text_diag_header(lines[i])
+        if hdr is None:
             i += 1
             continue
-        raw_line = int(m.group("line"))
-        col = int(m.group("col"))
-        sev = m.group("severity")
-        msg_lines = [m.group("msg").strip()]
+        raw_line, col, sev, first_msg = hdr
+        msg_lines = [first_msg]
         i += 1
-        while i < len(lines) and not _DIAG_RE.match(lines[i]) and "depends on axioms:" not in lines[i]:
+        while i < len(lines) and _match_text_diag_header(lines[i]) is None and "depends on axioms:" not in lines[i]:
             if lines[i].strip():
                 msg_lines.append(lines[i])
             i += 1
@@ -1339,10 +1390,7 @@ def _parse_text_diagnostics(
 def _parse_axioms(output: str, theorem_name: str) -> list[str]:
     if f"'{theorem_name}' does not depend on any axioms" in output:
         return []
-    m = _AXIOMS_RE.search(output)
-    if not m:
-        return []
-    return [tok.strip() for tok in m.group(1).split(",") if tok.strip()]
+    return _extract_axioms_list(output) or []
 
 
 def _extract_goal_summary(output: str) -> str:
