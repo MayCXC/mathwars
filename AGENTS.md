@@ -1,5 +1,9 @@
 # MathWars: Agent & Engineering Guidelines
 
+## Engineering Gates (Zero Improvisation & Zero Session Salad)
+- **Reference Gate:** Resolve every data shape, pass, and CLI/SDK invocation to a verified primary-source signature before writing code. Never invent flags, schemas, or minimal workarounds.
+- **Diagram / Blast-Radius Gate:** Treat prompts as queries/perturbations against the commuting construction, never as local surface diffs (`patch(S_t, literal(msg_t))`). Specialize all failures to exact root causes, generalize all corrections across every affected module, and implement complete consequences of every changed assumption while keeping cross-seam arrow tests intact.
+
 ## Gemini API Rules
 - Consult the `gemini-docs` MCP server (`gemini_search_docs` / `gemini_get_doc`) or `https://aistudio.google.com/llms.txt` before modifying Gemini API code.
 - Use `google-genai >= 3.2.0` (`genai.Client()`, letting the SDK resolve credentials natively from environment variables). Never use legacy `google-generativeai`.

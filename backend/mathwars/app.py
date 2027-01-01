@@ -205,7 +205,11 @@ def create_app(
     if verifier is None:
         import threading as _threading
 
-        _threading.Thread(target=mw_verifier.warmup, daemon=True).start()
+        _threading.Thread(
+            target=mw_verifier.warmup,
+            kwargs={"sequents": mw_store.list_sequents()},
+            daemon=True,
+        ).start()
     mw_gemini = gemini or GeminiService(cfg)
     limiter = _RateLimiter(cfg.rate_limit_rpm)
 

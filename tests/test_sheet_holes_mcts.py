@@ -228,3 +228,177 @@ def test_multiline_have_folding_and_cvrdt_sheet_lattice_join(tmp_path: Path) -> 
     )
     assert bad_subproof.cells[2].lattice == "refuted"
     assert not any(r.get("from_subproof") for r in extract_active_rules(bad_subproof))
+
+
+def test_beam_run_at_contract_col0_tactics_and_mcts_handle_lifecycle(tmp_path: Path) -> None:
+    import json
+
+    from mathwars.lean_kernel import (
+        KernelDiagnostic,
+        LeanKernelVerifier,
+        VerificationResult,
+        _normalize_tactic_seq_col0,
+    )
+
+    # 1. Column-0 tactic sequence normalization preserves nested `have ... := by` indentation
+    col0 = _normalize_tactic_seq_col0(
+        "  have h_sq : 0 ≤ (a - b) * (a - b) := by\n    exact MathWars.int_sq_nonneg (a - b)\n  exact MathWars.int_am_gm a b\n"
+    )
+    assert col0.splitlines() == [
+        "have h_sq : 0 ≤ (a - b) * (a - b) := by",
+        "  exact MathWars.int_sq_nonneg (a - b)",
+        "exact MathWars.int_am_gm a b",
+    ]
+
+    # 2. `Beam/Output.lean` `runAtResultJson` decoding + `documentVersionMismatch` resync signal
+    v = LeanKernelVerifier(lean_env_dir=tmp_path, max_cached_handles=8)
+    mismatch_json = json.dumps(
+        {
+            "ok": False,
+            "error": {
+                "code": "contentModified",
+                "message": "version mismatch",
+                "data": {"reason": "documentVersionMismatch", "expected_version": 1, "accepted_version": 2},
+            },
+        }
+    )
+    res_none, needs_resync = v._decode_run_at_payload(
+        stdout_text=mismatch_json, rel_path="MathWarsLib/Sequents/t.lean", elapsed_ms=3
+    )
+    assert res_none is None and needs_resync is True
+
+    run_ok_json = json.dumps(
+        {
+            "ok": True,
+            "result": {
+                "success": True,
+                "messages": [{"severity": "information", "text": "Try this: exact MathWars.int_am_gm a b"}],
+                "traces": [],
+                "proof_state": {
+                    "goals": [
+                        {
+                            "user_name": "main",
+                            "goal_prefix": "⊢ ",
+                            "target": "2 * a * b ≤ a * a + b * b",
+                            "hyps": [{"names": ["a", "b"], "type": "Int"}],
+                        }
+                    ]
+                },
+                "next_handle": {"workspaceId": "w1", "epoch": 1, "session": "s1", "raw": {"id": 7}},
+            },
+        }
+    )
+    decoded, needs_resync2 = v._decode_run_at_payload(
+        stdout_text=run_ok_json, rel_path="MathWarsLib/Sequents/t.lean", elapsed_ms=12
+    )
+    assert decoded is not None and not needs_resync2
+    assert decoded.verified is False  # open goal still present
+    assert decoded.try_this == ("exact MathWars.int_am_gm a b",)
+    assert decoded.beam_handle is not None
+    # Process-epoch handles must NOT leak into durable Firestore `to_dict()` payloads
+    assert "beam_handle" not in decoded.to_dict()
+
+    # 3. Multi-step MCTS handle chaining (`run-at-handle` -> `run-with` -> `release` -> `verify` on solve)
+    released: list[dict] = []
+    commit_verifies: list[str] = []
+    parent_handles_seen: list[dict | None] = []
+
+    class _BeamMctsVerifier(LeanKernelVerifier):
+        def __init__(self) -> None:
+            super().__init__(lean_env_dir=tmp_path, max_cached_handles=8)
+
+        def release_beam_handle(self, beam_handle: dict | None) -> bool:
+            if beam_handle:
+                released.append(beam_handle)
+            return True
+
+        def beam_branch_probe(
+            self,
+            *,
+            theorem_name: str,
+            theorem_signature: str,
+            prefix_tactic_body: str,
+            candidate_tactic: str,
+            parent_handle: dict | None = None,
+            linear: bool = False,
+            allow_sorry: bool = False,
+        ) -> VerificationResult:
+            parent_handles_seen.append(parent_handle)
+            if "int_sq_nonneg" in candidate_tactic and "int_am_gm" not in candidate_tactic:
+                return VerificationResult(
+                    verified=False,
+                    kernel_available=True,
+                    elapsed_ms=5,
+                    goal_summary="a b : Int, h_sq : 0 ≤ (a - b) * (a - b)\n⊢ 2 * a * b ≤ a * a + b * b",
+                    proof_state={"goals": [{"target": "2 * a * b ≤ a * a + b * b", "hyps": []}]},
+                    beam_handle={"rel_path": "MathWarsLib/Sequents/t.lean", "handle": {"step": 1}},
+                )
+            if "omega" in candidate_tactic:
+                return VerificationResult(
+                    verified=True,
+                    kernel_available=True,
+                    elapsed_ms=6,
+                    proof_state={"goals": []},
+                    beam_handle={"rel_path": "MathWarsLib/Sequents/t.lean", "handle": {"step": 2}},
+                )
+            return VerificationResult(
+                verified=False,
+                kernel_available=True,
+                elapsed_ms=4,
+                diagnostics=(KernelDiagnostic(line=1, col=1, severity="error", message="tactic failed"),),
+                proof_state={"goals": []},
+                error_reason="tactic failed",
+            )
+
+        def verify(
+            self, *, theorem_name: str, theorem_signature: str, tactic_body: str, **kwargs
+        ) -> VerificationResult:
+            commit_verifies.append(tactic_body)
+            return VerificationResult(
+                verified=True,
+                kernel_available=True,
+                elapsed_ms=9,
+                axioms=("propext",),
+                constructive=True,
+                proof_state={"goals": []},
+            )
+
+    class _TwoStepPolicyGemini:
+        configured = True
+        scored_open = 0
+
+        def propose_mcts_ops(self, *, current_lean_body: str, **kwargs) -> list[dict]:
+            if "int_sq_nonneg" not in current_lean_body:
+                return [
+                    {
+                        "op": '(@add claim "0 <= (a - b) * (a - b)" Have "exact MathWars.int_sq_nonneg (a - b)")',
+                        "prior": 0.9,
+                    }
+                ]
+            return [{"op": '(@edit goal {"rule": "Omega", "tactic": "omega"})', "prior": 0.95}]
+
+        def score_open_state_value(self, **kwargs) -> float:
+            self.scored_open += 1
+            return 0.82
+
+    store = MathWarsStore(backend="sqlite", sqlite_path=tmp_path / "beam_mcts.db", embedding_dim=64)
+    seq = store.get_sequent("alg_am_gm_int")
+    assert seq is not None
+    gem = _TwoStepPolicyGemini()
+    ver_inst = _BeamMctsVerifier()
+
+    out = run_mcts_search(
+        sequent=seq,
+        root_state_id=seq["root_state_id"],
+        store=store,
+        verifier=ver_inst,
+        gemini=gem,
+        rollouts=2,
+    )
+    # Rollout 1 added an intermediate `have` step: scored via Decisions API (not penalized 0.15!), CommitCheck NOT touched yet
+    assert gem.scored_open == 1
+    # Rollout 2 continued from Rollout 1's preserved `ProofSnapshot` handle (`step: 1`), solved the goal, confirmed on CommitCheck once, and released step-2 handle!
+    assert any(h is not None and h.get("handle") == {"step": 1} for h in parent_handles_seen)
+    assert len(commit_verifies) == 1
+    assert out["winning_state_id"] is not None
+    assert len(released) >= 1

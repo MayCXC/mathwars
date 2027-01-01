@@ -1,4 +1,12 @@
-"""Online PUCT MCTS over the Content-Addressed Proof-DAG Join-Semilattice CRDT."""
+"""Online PUCT MCTS over the Content-Addressed Proof-DAG Join-Semilattice CRDT.
+
+Follows `lean-beam`'s `docs/workflow/mcts-search.md` & `docs/workflow/commit-speculative.md`:
+- Preserves parent `ProofSnapshot` handles (`run-at-handle` -> `run-with` via `verifier.get_state_handle`
+  / `verifier.put_state_handle`) across sibling rollouts without modifying the Sequent baseline on disk.
+- Releases handles on failed or superseded branches (`verifier.release_beam_handle`).
+- Runs independent `#print axioms` commit confirmation (`verifier.verify(..., allow_sorry=False)` on
+  `MathWarsLib/CommitCheck.lean`) only when a speculative rollout closes all open goals (`0 sorry`).
+"""
 
 from __future__ import annotations
 
@@ -45,8 +53,6 @@ def select_best_leaf(nodes: dict[str, dict[str, Any]], root_id: str) -> dict[str
             return cur
         child_ids = [cid for cid in (cur.get("children_ids") or ()) if cid in nodes and cid not in visited]
         if not child_ids:
-            return cur
-        if len(child_ids) < 3 and cur.get("visits", 0) <= len(child_ids) + 1:
             return cur
         parent_v = max(1, int(cur.get("visits", 1)))
         best_cid = max(
@@ -111,6 +117,15 @@ def default_offline_candidate_ops(sheet: Sheet) -> list[tuple[list[Any], float]]
     return ops[:4]
 
 
+def _extract_incremental_tactic_delta(parent_body: str, child_body: str) -> tuple[str, str] | None:
+    """If `child_body` extends `parent_body` at the trailing open `sorry` slot, split `(prefix, delta)`."""
+    p_lines = [ln for ln in (parent_body or "").splitlines() if ln.strip() and ln.strip() != "sorry"]
+    c_lines = [ln for ln in (child_body or "").splitlines() if ln.strip() and ln.strip() != "sorry"]
+    if len(c_lines) > len(p_lines) and c_lines[: len(p_lines)] == p_lines:
+        return "\n".join(p_lines), "\n".join(c_lines[len(p_lines) :])
+    return None
+
+
 def run_mcts_search(
     *,
     sequent: dict[str, Any],
@@ -126,6 +141,10 @@ def run_mcts_search(
     pruned_by_witness: list[dict[str, Any]] = []
     winning_state_id: str | None = None
 
+    get_handle = getattr(verifier, "get_state_handle", lambda _sid: None)
+    put_handle = getattr(verifier, "put_state_handle", lambda _sid, _h: None)
+    release_handle = getattr(verifier, "release_beam_handle", lambda _h: False)
+
     for _ in range(max(1, min(6, int(rollouts)))):
         dag_list = store.list_proof_nodes(sequent_id)
         nodes = {n["state_id"]: n for n in dag_list}
@@ -140,6 +159,7 @@ def run_mcts_search(
 
         sheet = Sheet.from_dict(leaf["sheet"])
         compiled_cur = sheet_to_lean(sheet)
+        parent_handle = get_handle(leaf["state_id"])
 
         candidates: list[tuple[list[Any], float]] = []
         if gemini is not None and gemini.configured:
@@ -190,48 +210,66 @@ def run_mcts_search(
 
             compiled = sheet_to_lean(child_sheet)
             has_open_holes = any(c.hole_kind == "empty_hole" for c in child_sheet.cells)
-            parent_beam_handle = (leaf.get("verification") or {}).get("beam_handle")
+            delta_pair = _extract_incremental_tactic_delta(compiled_cur.tactic_body, compiled.tactic_body)
 
-            if (
-                op[0] == "@edit"
-                and len(op) >= 3
-                and isinstance(op[2], dict)
-                and op[2].get("tactic")
-                and str(op[2]["tactic"]).strip() not in ("?", "sorry")
-            ):
-                prefix_lines = [ln for ln in compiled_cur.tactic_body.splitlines() if ln.strip() != "sorry"]
+            if delta_pair is not None:
+                prefix_body, delta_tactic = delta_pair
                 probe_ver = verifier.beam_branch_probe(
                     theorem_name=sequent["theorem_name"],
                     theorem_signature=sequent["theorem_signature"],
-                    prefix_tactic_body="\n".join(prefix_lines),
-                    candidate_tactic=str(op[2]["tactic"]),
-                    parent_handle=parent_beam_handle,
+                    prefix_tactic_body=prefix_body,
+                    candidate_tactic=delta_tactic,
+                    parent_handle=parent_handle,
+                    allow_sorry=has_open_holes,
                 )
-                if probe_ver.kernel_available and not probe_ver.verified and probe_ver.error_reason:
-                    ver = probe_ver
-                else:
-                    ver = verifier.verify(
-                        theorem_name=sequent["theorem_name"],
-                        theorem_signature=sequent["theorem_signature"],
-                        tactic_body=compiled.tactic_body,
-                        line_to_fitch_id=compiled.line_to_fitch_id,
-                        allow_sorry=has_open_holes,
-                    )
-                    if probe_ver.beam_handle and ver.beam_handle is None:
-                        from dataclasses import replace
-
-                        ver = replace(ver, beam_handle=probe_ver.beam_handle)
             else:
+                probe_ver = verifier.beam_branch_probe(
+                    theorem_name=sequent["theorem_name"],
+                    theorem_signature=sequent["theorem_signature"],
+                    prefix_tactic_body="",
+                    candidate_tactic=compiled.tactic_body,
+                    parent_handle=None,
+                    allow_sorry=has_open_holes,
+                )
+
+            has_probe_error = any(d.severity == "error" for d in probe_ver.diagnostics)
+            if has_probe_error:
+                if probe_ver.beam_handle:
+                    release_handle(probe_ver.beam_handle)
+                ver = probe_ver
+            elif not has_open_holes and probe_ver.verified:
+                # Commit-speculative handoff: confirm complete proof + `#print axioms` on `CommitCheck.lean`
+                if probe_ver.beam_handle:
+                    release_handle(probe_ver.beam_handle)
                 ver = verifier.verify(
                     theorem_name=sequent["theorem_name"],
                     theorem_signature=sequent["theorem_signature"],
                     tactic_body=compiled.tactic_body,
                     line_to_fitch_id=compiled.line_to_fitch_id,
-                    allow_sorry=has_open_holes,
+                    allow_sorry=False,
                 )
+            else:
+                # Valid intermediate proof state: preserve `beam_handle` for child continuations!
+                if probe_ver.beam_handle:
+                    put_handle(child_id, probe_ver.beam_handle)
+                ver = probe_ver
+
             err_msgs = {
                 d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id
             }
+            if has_probe_error and not err_msgs:
+                # Attribute step failure to the last non-open modified cell so the sheet reflects `error_hole`
+                last_filled = next(
+                    (
+                        c
+                        for c in reversed(child_sheet.cells)
+                        if c.role in ("claim", "calc", "goal") and c.hole_kind != "empty_hole"
+                    ),
+                    None,
+                )
+                if last_filled is not None and ver.error_reason:
+                    err_msgs[last_filled.id] = ver.error_reason
+
             if ver.kernel_available or err_msgs:
                 mark_sheet_kernel_verified(
                     child_sheet,
@@ -244,7 +282,7 @@ def run_mcts_search(
                 val = 1.0
             elif not ver.kernel_available:
                 val = 0.6 if bad_cell is None else 0.1
-            elif any(d.severity == "error" and "unsolved goals" not in d.message for d in ver.diagnostics):
+            elif has_probe_error and not any("unsolved goals" in d.message for d in ver.diagnostics):
                 val = 0.15
             elif gemini is not None and gemini.configured:
                 val = gemini.score_open_state_value(

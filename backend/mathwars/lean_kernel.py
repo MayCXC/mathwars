@@ -1,14 +1,24 @@
-"""Stateless Lean 4 (`LEAN_PATH` direct `.olean` + warm `lean-beam`) verifier & live row prober.
+"""Lean 4 kernel & stateful `lean-beam` broker client for MathWars.
 
-Enforces:
-- Locked theorem signature (submissions and probes supply ONLY the proof body after `:= by`).
-- Static pre-check rejecting `sorry` (on final solve), `admit`, `axiom`, `unsafe`,
-  `implemented_by`, `extern`, `native_decide`, and metaprogramming/IO directives (`#eval`, `IO.`).
-- Direct toolchain `lean --json` invocation with `LEAN_PATH` pointing straight at precompiled
-  `MathWarsLib` `.olean`s and a minimal secret-free child `env` (eliminating `lake env` startup
-  and nested namespace conflicts inside Cloud Run's gVisor container sandbox).
-- Warm `lean-beam` (`serve` / `sync` / `todo` / `goals` / `run-at` / `run-with`) broker queries for
-  low-latency speculative row editing probes (`goals`, diagnostics, and `Try this:` suggestions).
+Implements `leanprover/lean-beam`'s primary-documented workflows without scratch-file anti-patterns:
+- Per-Sequent immutable baseline workspace modules (`MathWarsLib/Sequents/<theorem>.lean` containing
+  `theorem <name> <sig> := by\n  sorry`), synced once (`lean-beam sync`) so speculative `run-at`,
+  `run-at-handle`, `run-with`, `run-with-linear`, `goals`, and `release` never rewrite the baseline
+  on disk or invalidate active proof-search handles (`docs/workflow/anti-patterns.md`,
+  `docs/workflow/mcts-search.md`, `docs/workflow/workflow-details.md`).
+- Column-0 tactic-sequence normalization (`_normalize_tactic_seq_col0`) for `--stdin` tactic probes
+  at `(line=5, character=2)` (`docs/workflow/lean-run-at-semantics.md` §4).
+- Typed `Beam/Output.lean` response decoding (`runAtMessageJson` `{"severity", "text"}`,
+  `proofStateJson` `{"goals": [...]}`, `next_handle`, and `documentVersionMismatch` resync).
+- Process-local bounded `state_id -> beam_handle` table with explicit `lean-beam release` on LRU
+  eviction and dead-end branches (keeping process-epoch-bound `Broker.Handle` tokens out of durable
+  Firestore `CvRDT` documents).
+- Separate `MathWarsLib/CommitCheck.lean` module for final committed proof confirmation
+  (`lean-beam sync --diagnostics all` + `#print axioms` subset check against
+  `{propext, Classical.choice, Quot.sound}`, falling back cleanly to direct `LEAN_PATH` `lean --json`
+  when `lean-beam` is absent; `docs/workflow/commit-speculative.md`,
+  `docs/workflow/trust-and-validation.md`).
+- Native `lean-beam workspace-symbols` lookup merged with `MathWarsLib` declaration signatures.
 """
 
 from __future__ import annotations
@@ -21,6 +31,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,6 +63,7 @@ _DIAG_RE = re.compile(
 _AXIOMS_RE = re.compile(r"depends on axioms:\s*\[([^\]]*)\]")
 _TRY_THIS_RE = re.compile(r"Try this:\s*(?:\n\s*)?([^\n]+)")
 _DECL_RE = re.compile(r"^(?:theorem|def|abbrev)\s+([A-Za-z0-9_'.]+)\s*(.+?)\s*:=", re.MULTILINE)
+_SAFE_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
 @dataclass(frozen=True)
@@ -103,9 +115,19 @@ class VerificationResult:
             "goal_summary": self.goal_summary,
             "proof_state": ps,
             "try_this": list(self.try_this),
-            "beam_handle": self.beam_handle,
             "error_reason": self.error_reason,
         }
+
+
+@dataclass(frozen=True)
+class _SequentBaseline:
+    """Immutable synced `lean-beam` workspace module holding `theorem <name> <sig> := by\n  sorry`."""
+
+    rel_path: str
+    theorem_signature: str
+    version: int
+    sorry_line_0: int = 5
+    sorry_col_0: int = 2
 
 
 def _direct_toolchain_bin_dirs() -> list[str]:
@@ -163,6 +185,55 @@ def static_check_proof_body(tactic_body: str, *, allow_sorry: bool = False) -> l
     return errors
 
 
+def _normalize_tactic_seq_col0(tactic_body: str) -> str:
+    """Align top-level sibling tactics at column `0` while preserving relative block indentation.
+
+    Per `lean-beam`'s `docs/workflow/lean-run-at-semantics.md` §4, tactic probes run inside the
+    proof (`Lean.Parser.Tactic.tacticSeq`) with the first tactic's column as `0` and more-indented
+    lines continuing nested `have ... := by`, `calc`, or bullet blocks.
+    """
+    lines = [ln.rstrip() for ln in (tactic_body or "").splitlines()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return "sorry"
+    min_indent = min((len(ln) - len(ln.lstrip(" ")) for ln in lines if ln.strip()), default=0)
+    out = [(ln[min_indent:] if ln.strip() else "") for ln in lines]
+    return "\n".join(out)
+
+
+def _strip_trailing_open_sorry(col0_tactic_seq: str) -> tuple[str, bool]:
+    """If a col-0 tactic sequence ends with a top-level `sorry`, strip it so `run-at` exposes the open `ProofState`."""
+    lines = col0_tactic_seq.splitlines()
+    if lines and lines[-1].strip() == "sorry" and not lines[-1].startswith(" "):
+        prefix = "\n".join(lines[:-1]).strip()
+        if prefix:
+            return prefix, True
+    return col0_tactic_seq, False
+
+
+def assemble_sequent_baseline_source(
+    *,
+    theorem_name: str,
+    theorem_signature: str,
+    imports: tuple[str, ...] = ("MathWarsLib",),
+) -> tuple[str, int, int]:
+    """Assemble immutable per-Sequent placeholder module (`sorry` at 0-based `(line, col=2)`)."""
+    import_lines = [f"import {imp}" for imp in imports]
+    header_lines = [
+        *import_lines,
+        "",
+        "open MathWars MathWars.Fitch",
+        "",
+        f"theorem {theorem_name} {theorem_signature} := by",
+    ]
+    sorry_line_0 = len(header_lines)
+    source = "\n".join([*header_lines, "  sorry", ""])
+    return source, sorry_line_0, 2
+
+
 def assemble_verification_file(
     *,
     theorem_name: str,
@@ -170,7 +241,7 @@ def assemble_verification_file(
     tactic_body: str,
     imports: tuple[str, ...] = ("MathWarsLib",),
 ) -> tuple[str, int]:
-    """Assemble locked Lean 4 file and return `(source_text, body_start_line_1indexed)`."""
+    """Assemble locked Lean 4 commit-confirmation file and return `(source_text, body_start_line_1indexed)`."""
     import_lines = [f"import {imp}" for imp in imports]
     header_lines = [
         *import_lines,
@@ -192,20 +263,40 @@ def assemble_verification_file(
     return source, body_start_line
 
 
+def _summarize_proof_state(ps: dict[str, Any]) -> str:
+    goals = ps.get("goals") or []
+    if not goals:
+        return ""
+    chunks: list[str] = []
+    for g in goals[:4]:
+        hyps = ", ".join(f"{' '.join(h.get('names') or [])} : {h.get('type', '')}" for h in (g.get("hyps") or [])[:6])
+        prefix = g.get("goalPrefix") or g.get("goal_prefix") or "⊢ "
+        target = g.get("target") or ""
+        chunks.append(f"{hyps}\n{prefix}{target}".strip())
+    return "\n\n".join(chunks)[:1600]
+
+
 class LeanKernelVerifier:
-    """Runs fast direct `LEAN_PATH` Lean 4 kernel checks and warm `lean-beam` speculative probes."""
+    """Stateful `lean-beam` workspace client + independent `#print axioms` commit verifier."""
 
     def __init__(
         self,
         *,
         lean_env_dir: Path,
         timeout_s: float = 15.0,
+        max_cached_handles: int = 128,
     ) -> None:
         self.lean_env_dir = Path(lean_env_dir).resolve()
         self.timeout_s = float(timeout_s)
+        self.max_cached_handles = max(8, int(max_cached_handles))
         self._beam_daemon_proc: subprocess.Popen[str] | None = None
-        self._beam_lock = threading.Lock()
-        self._cached_symbols: list[dict[str, str]] | None = None
+        self._daemon_lock = threading.Lock()
+        self._baseline_lock = threading.Lock()
+        self._commit_lock = threading.Lock()
+        self._handle_lock = threading.Lock()
+        self._baselines: dict[str, _SequentBaseline] = {}
+        self._state_handles: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._cached_static_symbols: list[dict[str, str]] | None = None
 
     def _clean_lean_env(self, home_dir: Path | None = None) -> dict[str, str]:
         """Build a minimal secret-free child process environment with `LEAN_PATH` set directly."""
@@ -215,6 +306,7 @@ class LeanKernelVerifier:
             "HOME": str(home_dir or self.lean_env_dir),
             "ELAN_HOME": os.environ.get("ELAN_HOME", "/opt/elan"),
             "LANG": "C.UTF-8",
+            "BEAM_PROGRESS": "0",
         }
         olean_dirs: list[str] = []
         for candidate in (
@@ -228,58 +320,132 @@ class LeanKernelVerifier:
         return env
 
     def _ensure_beam_daemon(self, beam_bin: str, env: dict[str, str]) -> bool:
-        """Ensure a warm `lean-beam --root <lean_env_dir> serve` process is running."""
-        try:
-            status_p = subprocess.run(
-                [beam_bin, "--root", str(self.lean_env_dir), "status"],
+        """Ensure a single warm `lean-beam --root <lean_env_dir> serve` owner is active."""
+        with self._daemon_lock:
+            try:
+                status_p = subprocess.run(
+                    [beam_bin, "--root", str(self.lean_env_dir), "status"],
+                    cwd=str(self.lean_env_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                if status_p.returncode == 0 and '"running"' in status_p.stdout:
+                    return True
+                if self._beam_daemon_proc is None or self._beam_daemon_proc.poll() is not None:
+                    self._beam_daemon_proc = subprocess.Popen(
+                        [beam_bin, "--root", str(self.lean_env_dir), "serve"],
+                        cwd=str(self.lean_env_dir),
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    for _ in range(20):
+                        time.sleep(0.15)
+                        chk = subprocess.run(
+                            [beam_bin, "--root", str(self.lean_env_dir), "status"],
+                            cwd=str(self.lean_env_dir),
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=1.5,
+                            check=False,
+                        )
+                        if chk.returncode == 0 and '"running"' in chk.stdout:
+                            return True
+            except Exception:
+                return False
+            return False
+
+    def _ensure_sequent_baseline(
+        self,
+        *,
+        beam_bin: str,
+        env: dict[str, str],
+        theorem_name: str,
+        theorem_signature: str,
+        force_resync: bool = False,
+    ) -> _SequentBaseline | None:
+        """Ensure immutable `MathWarsLib/Sequents/<theorem>.lean` (`:= by sorry`) is synced once."""
+        if not self.lean_env_dir.is_dir():
+            return None
+        safe_name = _SAFE_IDENT_RE.sub("_", theorem_name or "sequent") or "sequent"
+        rel_path = f"MathWarsLib/Sequents/{safe_name}.lean"
+        abs_path = self.lean_env_dir / rel_path
+        expected_src, sorry_line_0, sorry_col_0 = assemble_sequent_baseline_source(
+            theorem_name=theorem_name,
+            theorem_signature=theorem_signature,
+        )
+
+        with self._baseline_lock:
+            cached = self._baselines.get(theorem_name)
+            if (
+                cached is not None
+                and not force_resync
+                and cached.theorem_signature == theorem_signature
+                and abs_path.is_file()
+            ):
+                return cached
+
+            if not self._ensure_beam_daemon(beam_bin, env):
+                return None
+
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            if not abs_path.is_file() or abs_path.read_text(encoding="utf-8") != expected_src:
+                abs_path.write_text(expected_src, encoding="utf-8")
+
+            sync_p = subprocess.run(
+                [beam_bin, "--root", str(self.lean_env_dir), "sync", rel_path],
                 cwd=str(self.lean_env_dir),
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=2.0,
+                timeout=min(14.0, self.timeout_s),
                 check=False,
             )
-            if status_p.returncode == 0 and '"running"' in status_p.stdout:
-                return True
-            if self._beam_daemon_proc is None or self._beam_daemon_proc.poll() is not None:
-                self._beam_daemon_proc = subprocess.Popen(
-                    [beam_bin, "--root", str(self.lean_env_dir), "serve"],
-                    cwd=str(self.lean_env_dir),
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-                for _ in range(12):
-                    time.sleep(0.12)
-                    chk = subprocess.run(
-                        [beam_bin, "--root", str(self.lean_env_dir), "status"],
-                        cwd=str(self.lean_env_dir),
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=1.5,
-                        check=False,
-                    )
-                    if chk.returncode == 0 and '"running"' in chk.stdout:
-                        return True
-        except Exception:
-            return False
-        return False
+            if sync_p.returncode != 0 or not sync_p.stdout.strip():
+                return None
+            outer = json.loads(sync_p.stdout)
+            if not outer.get("ok", True):
+                return None
+            res = outer.get("result") if isinstance(outer.get("result"), dict) else outer
+            baseline = _SequentBaseline(
+                rel_path=rel_path,
+                theorem_signature=theorem_signature,
+                version=int(res.get("version", 1)),
+                sorry_line_0=sorry_line_0,
+                sorry_col_0=sorry_col_0,
+            )
+            self._baselines[theorem_name] = baseline
+            return baseline
 
-    def warmup(self) -> None:
-        """Pre-warm `lean-beam serve` and `BeamScratch.lean`'s `import MathWarsLib` snapshot on container start."""
+    def warmup(self, sequents: list[dict[str, Any]] | None = None) -> None:
+        """Pre-warm `lean-beam serve`, `MathWarsLib/CommitCheck.lean`, and Sequent baselines."""
         _, _, beam_bin = find_lean_binaries()
         if not beam_bin or not self.lean_env_dir.is_dir():
             return
-        self._verify_via_warm_beam(
+        env = self._clean_lean_env()
+        if not self._ensure_beam_daemon(beam_bin, env):
+            return
+        self._verify_commit_via_beam(
             beam_bin=beam_bin,
-            theorem_name="_beam_warmup",
+            theorem_name="_beam_commit_warmup",
             theorem_signature=": True",
             tactic_body="  trivial",
             line_to_fitch_id={},
             allow_sorry=False,
         )
+        for seq in (sequents or ())[:4]:
+            if seq.get("theorem_name") and seq.get("theorem_signature"):
+                self._ensure_sequent_baseline(
+                    beam_bin=beam_bin,
+                    env=env,
+                    theorem_name=str(seq["theorem_name"]),
+                    theorem_signature=str(seq["theorem_signature"]),
+                )
 
     def status(self) -> dict[str, Any]:
         lake, lean, beam = find_lean_binaries()
@@ -294,23 +460,226 @@ class LeanKernelVerifier:
             "precompiled_oleans": has_olean,
         }
 
-    def list_workspace_symbols(self, query: str = "") -> list[dict[str, str]]:
-        """Return matching `MathWarsLib` theorem/definition signatures for in-place row assistance."""
-        if self._cached_symbols is None:
+    # --- Stateful MCTS Handle Table (`run-at-handle` / `run-with` / `release`) ---
+
+    def get_state_handle(self, state_id: str) -> dict[str, Any] | None:
+        with self._handle_lock:
+            h = self._state_handles.get(state_id)
+            if h is not None:
+                self._state_handles.move_to_end(state_id)
+            return h
+
+    def put_state_handle(self, state_id: str, beam_handle: dict[str, Any] | None) -> None:
+        if not state_id or not beam_handle or not beam_handle.get("handle"):
+            return
+        evicted: list[dict[str, Any]] = []
+        with self._handle_lock:
+            old = self._state_handles.pop(state_id, None)
+            if old and old != beam_handle:
+                evicted.append(old)
+            self._state_handles[state_id] = beam_handle
+            while len(self._state_handles) > self.max_cached_handles:
+                _, oldest = self._state_handles.popitem(last=False)
+                evicted.append(oldest)
+        for eh in evicted:
+            self.release_beam_handle(eh)
+
+    def drop_state_handle(self, state_id: str) -> None:
+        with self._handle_lock:
+            old = self._state_handles.pop(state_id, None)
+        if old:
+            self.release_beam_handle(old)
+
+    def release_beam_handle(self, beam_handle: dict[str, Any] | None) -> bool:
+        """Explicitly release a preserved `lean-beam` handle (`docs/workflow/mcts-search.md` §5)."""
+        if not beam_handle or not isinstance(beam_handle, dict):
+            return False
+        rel_path = beam_handle.get("rel_path")
+        raw_handle = beam_handle.get("handle")
+        if not rel_path or not raw_handle:
+            return False
+        _, _, beam_bin = find_lean_binaries()
+        if not beam_bin or not self.lean_env_dir.is_dir():
+            return False
+        env = self._clean_lean_env()
+        try:
+            proc = subprocess.run(
+                [beam_bin, "--root", str(self.lean_env_dir), "release", str(rel_path), "-"],
+                cwd=str(self.lean_env_dir),
+                env=env,
+                input=json.dumps(raw_handle),
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+
+    # --- Workspace Symbols (`lean-beam workspace-symbols` + `MathWarsLib` signatures) ---
+
+    def _static_mathwars_symbols(self) -> list[dict[str, str]]:
+        if self._cached_static_symbols is None:
             syms: list[dict[str, str]] = []
-            basic = self.lean_env_dir / "MathWarsLib" / "Basic.lean"
-            if basic.is_file():
-                src = basic.read_text(encoding="utf-8")
-                for m in _DECL_RE.finditer(src):
-                    nm = m.group(1).strip()
-                    sig = " ".join(m.group(2).split())
-                    full_nm = nm if nm.startswith("MathWars.") else f"MathWars.{nm}"
-                    syms.append({"name": full_nm, "signature": sig})
-            self._cached_symbols = syms
-        q = (query or "").strip().lower()
-        if not q:
-            return self._cached_symbols[:8]
-        return [s for s in self._cached_symbols if q in s["name"].lower() or q in s["signature"].lower()][:8]
+            for mod_file, ns_prefix in (
+                (self.lean_env_dir / "MathWarsLib" / "Basic.lean", "MathWars."),
+                (self.lean_env_dir / "MathWarsLib" / "Fitch.lean", "MathWars.Fitch."),
+            ):
+                if mod_file.is_file():
+                    src = mod_file.read_text(encoding="utf-8")
+                    for m in _DECL_RE.finditer(src):
+                        nm = m.group(1).strip()
+                        sig = " ".join(m.group(2).split())
+                        full_nm = nm if nm.startswith("MathWars.") else f"{ns_prefix}{nm}"
+                        syms.append({"name": full_nm, "signature": sig})
+            self._cached_static_symbols = syms
+        return self._cached_static_symbols
+
+    def list_workspace_symbols(self, query: str = "") -> list[dict[str, str]]:
+        """Query `lean-beam workspace-symbols <query>` and enrich with `MathWarsLib` type signatures."""
+        static_syms = self._static_mathwars_symbols()
+        static_by_name = {s["name"]: s["signature"] for s in static_syms}
+        q = (query or "").strip()
+        q_low = q.lower()
+
+        matched: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        _, _, beam_bin = find_lean_binaries()
+        if q and beam_bin and self.lean_env_dir.is_dir():
+            env = self._clean_lean_env()
+            try:
+                if self._ensure_beam_daemon(beam_bin, env):
+                    proc = subprocess.run(
+                        [beam_bin, "--root", str(self.lean_env_dir), "workspace-symbols", q],
+                        cwd=str(self.lean_env_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=2.5,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        outer = json.loads(proc.stdout)
+                        if outer.get("ok", True):
+                            res = outer.get("result")
+                            items = (
+                                res.get("value")
+                                if isinstance(res, dict) and isinstance(res.get("value"), list)
+                                else (res.get("symbols") if isinstance(res, dict) else res)
+                            )
+                            if isinstance(items, list):
+                                for it in items:
+                                    if not isinstance(it, dict) or not it.get("name"):
+                                        continue
+                                    nm = str(it["name"])
+                                    if nm in seen or "_beam_" in nm or "Sequents." in nm:
+                                        continue
+                                    seen.add(nm)
+                                    sig = static_by_name.get(nm) or str(
+                                        it.get("detail") or it.get("containerName") or "workspace symbol"
+                                    )
+                                    matched.append({"name": nm, "signature": sig})
+                                    if len(matched) >= 8:
+                                        return matched
+            except Exception:
+                pass
+
+        for s in static_syms:
+            if s["name"] in seen:
+                continue
+            if not q_low or q_low in s["name"].lower() or q_low in s["signature"].lower():
+                seen.add(s["name"])
+                matched.append(s)
+                if len(matched) >= 8:
+                    break
+        return matched
+
+    # --- Typed `Beam/Output.lean` `runAtResultJson` Decoder ---
+
+    def _decode_run_at_payload(
+        self,
+        *,
+        stdout_text: str,
+        rel_path: str,
+        elapsed_ms: int,
+        focus_fitch_id: str | None = None,
+        focus_line: int = 1,
+        has_stripped_open_sorry: bool = False,
+    ) -> tuple[VerificationResult | None, bool]:
+        """Decode `lean-beam run-at` / `run-at-handle` / `run-with` JSON (`Beam/Output.lean:187`).
+
+        Returns `(result_or_none, needs_version_resync)`.
+        """
+        outer = json.loads(stdout_text)
+        if outer.get("ok") is False:
+            err = outer.get("error") or {}
+            data = err.get("data") if isinstance(err.get("data"), dict) else {}
+            if err.get("code") == "contentModified" and data.get("reason") == "documentVersionMismatch":
+                return None, True
+            return None, False
+
+        res = outer.get("result") if isinstance(outer.get("result"), dict) else outer
+        ok = bool(res.get("success", True))
+        raw_msgs = res.get("messages") or []
+        diags: list[KernelDiagnostic] = []
+        try_this: list[str] = []
+        uses_sorry_msg = False
+
+        for m in raw_msgs:
+            if isinstance(m, dict):
+                raw_sev = str(m.get("severity") or "information").lower()
+                txt = str(m.get("text") or "").strip()
+            else:
+                raw_sev = "error" if not ok else "info"
+                txt = str(m).strip()
+            if not txt:
+                continue
+            sev = "info" if raw_sev == "information" else raw_sev
+            if "uses 'sorry'" in txt or "uses `sorry`" in txt:
+                uses_sorry_msg = True
+            for tt in _extract_try_this(txt):
+                if tt not in try_this:
+                    try_this.append(tt)
+            diags.append(
+                KernelDiagnostic(
+                    line=focus_line if sev == "error" else 0,
+                    col=1,
+                    severity=sev,
+                    message=txt,
+                    fitch_line_id=focus_fitch_id if sev == "error" else None,
+                )
+            )
+
+        ps = enrich_beam_proof_state(res.get("proof_state"))
+        goal_summary = _summarize_proof_state(ps)
+        next_h = res.get("next_handle")
+        goals_empty = len(ps.get("goals") or []) == 0
+        verified = ok and goals_empty and (not has_stripped_open_sorry) and (not uses_sorry_msg)
+        err_reason = ""
+        if not ok:
+            first_err = next((d.message for d in diags if d.severity == "error"), "")
+            err_reason = first_err or "tactic failed"
+        elif not verified:
+            err_reason = "proof incomplete (open goals remain)"
+
+        return (
+            VerificationResult(
+                verified=verified,
+                kernel_available=True,
+                elapsed_ms=elapsed_ms,
+                diagnostics=tuple(diags),
+                goal_summary=goal_summary,
+                proof_state=ps,
+                try_this=tuple(try_this),
+                beam_handle={"rel_path": rel_path, "handle": next_h} if next_h else None,
+                error_reason=err_reason,
+            ),
+            False,
+        )
+
+    # --- Speculative Step & Branch Probing (`run-at`, `run-at-handle`, `run-with`, `run-with-linear`) ---
 
     def beam_branch_probe(
         self,
@@ -320,12 +689,14 @@ class LeanKernelVerifier:
         prefix_tactic_body: str,
         candidate_tactic: str,
         parent_handle: dict[str, Any] | None = None,
+        linear: bool = False,
+        allow_sorry: bool = False,
     ) -> VerificationResult:
-        """Probe one speculative tactic step via warm `lean-beam` (`run-at` / `run-with`),
-        falling back cleanly to direct `LEAN_PATH` `verify(..., allow_sorry=True)` if unavailable.
+        """Probe one speculative tactic step via stateful `lean-beam` (`run-at-handle` / `run-with`),
+        keeping the Sequent baseline module untouched on disk so preserved handles stay valid.
         """
         _, _, beam_bin = find_lean_binaries()
-        static_errs = static_check_proof_body(candidate_tactic, allow_sorry=False)
+        static_errs = static_check_proof_body(candidate_tactic, allow_sorry=allow_sorry)
         if static_errs:
             return VerificationResult(
                 verified=False,
@@ -339,107 +710,98 @@ class LeanKernelVerifier:
         if beam_bin and self.lean_env_dir.is_dir():
             t0 = time.monotonic()
             env = self._clean_lean_env()
-            scratch_rel = "BeamScratch.lean"
-            scratch_file = self.lean_env_dir / scratch_rel
             root_arg = str(self.lean_env_dir)
-            with self._beam_lock:
+
+            # 1. Continue directly from a preserved parent `ProofSnapshot` handle via `--handle-file` + `--stdin`
+            if (
+                parent_handle
+                and isinstance(parent_handle, dict)
+                and parent_handle.get("rel_path")
+                and parent_handle.get("handle")
+            ):
+                rel = str(parent_handle["rel_path"])
+                col0_cand, stripped_sorry = _strip_trailing_open_sorry(_normalize_tactic_seq_col0(candidate_tactic))
+                cmd_verb = "run-with-linear" if linear else "run-with"
                 try:
                     if self._ensure_beam_daemon(beam_bin, env):
-                        if (
-                            parent_handle
-                            and isinstance(parent_handle, dict)
-                            and parent_handle.get("rel_path") == scratch_rel
-                            and parent_handle.get("handle")
-                        ):
+                        with tempfile.NamedTemporaryFile(
+                            mode="w", suffix=".handle.json", encoding="utf-8", delete=True
+                        ) as hf:
+                            json.dump(parent_handle["handle"], hf)
+                            hf.flush()
                             proc = subprocess.run(
-                                [beam_bin, "--root", root_arg, "run-with", scratch_rel, "-", "--", candidate_tactic],
+                                [beam_bin, "--root", root_arg, cmd_verb, rel, "--handle-file", hf.name, "--stdin"],
                                 cwd=root_arg,
                                 env=env,
-                                input=json.dumps(parent_handle["handle"]),
+                                input=col0_cand,
                                 capture_output=True,
                                 text=True,
                                 timeout=min(8.0, self.timeout_s),
                                 check=False,
                             )
-                            if proc.returncode == 0 and proc.stdout.strip():
-                                outer = json.loads(proc.stdout)
-                                res = outer.get("result") if isinstance(outer.get("result"), dict) else outer
-                                ok = bool(outer.get("ok", True)) and bool(res.get("success", True))
-                                ps = enrich_beam_proof_state(res.get("proof_state"))
-                                next_h = res.get("next_handle")
-                                msgs = res.get("messages") or []
-                                try_this = tuple(_extract_try_this("\n".join(str(m) for m in msgs)))
-                                err_msg = "" if ok else (str(msgs[0]) if msgs else "tactic failed")
-                                return VerificationResult(
-                                    verified=(ok and len(ps["goals"]) == 0),
-                                    kernel_available=True,
-                                    elapsed_ms=int((time.monotonic() - t0) * 1000),
-                                    proof_state=ps,
-                                    try_this=try_this,
-                                    beam_handle={"rel_path": scratch_rel, "handle": next_h} if next_h else None,
-                                    error_reason=err_msg,
-                                )
-
-                        body = f"{prefix_tactic_body.rstrip()}\n  sorry" if prefix_tactic_body.strip() else "  sorry"
-                        source, body_start = assemble_verification_file(
-                            theorem_name=theorem_name,
-                            theorem_signature=theorem_signature,
-                            tactic_body=body,
-                        )
-                        scratch_file.write_text(source, encoding="utf-8")
-                        sync_p = subprocess.run(
-                            [beam_bin, "--root", root_arg, "sync", scratch_rel],
-                            cwd=root_arg,
-                            env=env,
-                            capture_output=True,
-                            text=True,
-                            timeout=min(10.0, self.timeout_s),
-                            check=False,
-                        )
-                        if sync_p.returncode == 0 and sync_p.stdout.strip():
-                            sync_outer = json.loads(sync_p.stdout)
-                            doc_ver = str((sync_outer.get("result") or {}).get("version", 1))
-                            sorry_line_0 = body_start + len(body.splitlines()) - 2
-                            run_p = subprocess.run(
-                                [
-                                    beam_bin,
-                                    "--root",
-                                    root_arg,
-                                    "run-at-handle",
-                                    scratch_rel,
-                                    doc_ver,
-                                    str(sorry_line_0),
-                                    "2",
-                                    "--stdin",
-                                ],
-                                cwd=root_arg,
-                                env=env,
-                                input=candidate_tactic,
-                                capture_output=True,
-                                text=True,
-                                timeout=min(8.0, self.timeout_s),
-                                check=False,
+                        if proc.returncode == 0 and proc.stdout.strip():
+                            decoded, _ = self._decode_run_at_payload(
+                                stdout_text=proc.stdout,
+                                rel_path=rel,
+                                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                has_stripped_open_sorry=stripped_sorry,
                             )
-                            if run_p.returncode == 0 and run_p.stdout.strip():
-                                outer = json.loads(run_p.stdout)
-                                res = outer.get("result") if isinstance(outer.get("result"), dict) else outer
-                                ok = bool(outer.get("ok", True)) and bool(res.get("success", True))
-                                ps = enrich_beam_proof_state(res.get("proof_state"))
-                                next_h = res.get("next_handle")
-                                msgs = res.get("messages") or []
-                                try_this = tuple(_extract_try_this("\n".join(str(m) for m in msgs)))
-                                err_msg = "" if ok else (str(msgs[0]) if msgs else "tactic failed")
-                                return VerificationResult(
-                                    verified=(ok and len(ps["goals"]) == 0),
-                                    kernel_available=True,
-                                    elapsed_ms=int((time.monotonic() - t0) * 1000),
-                                    proof_state=ps,
-                                    try_this=try_this,
-                                    beam_handle={"rel_path": scratch_rel, "handle": next_h} if next_h else None,
-                                    error_reason=err_msg,
-                                )
+                            if decoded is not None:
+                                return decoded
                 except Exception:
                     pass
+
+            # 2. Mint a preserved handle from the immutable per-Sequent baseline via `run-at-handle --stdin`
+            combined_raw = (
+                f"{_normalize_tactic_seq_col0(prefix_tactic_body)}\n{_normalize_tactic_seq_col0(candidate_tactic)}"
+                if prefix_tactic_body.strip()
+                else _normalize_tactic_seq_col0(candidate_tactic)
+            )
+            col0_seq, stripped_sorry = _strip_trailing_open_sorry(combined_raw)
+            for attempt in range(2):
+                baseline = self._ensure_sequent_baseline(
+                    beam_bin=beam_bin,
+                    env=env,
+                    theorem_name=theorem_name,
+                    theorem_signature=theorem_signature,
+                    force_resync=(attempt > 0),
+                )
+                if baseline is None:
+                    break
+                try:
+                    run_p = subprocess.run(
+                        [
+                            beam_bin,
+                            "--root",
+                            root_arg,
+                            "run-at-handle",
+                            baseline.rel_path,
+                            str(baseline.version),
+                            str(baseline.sorry_line_0),
+                            str(baseline.sorry_col_0),
+                            "--stdin",
+                        ],
+                        cwd=root_arg,
+                        env=env,
+                        input=col0_seq,
+                        capture_output=True,
+                        text=True,
+                        timeout=min(8.0, self.timeout_s),
+                        check=False,
+                    )
+                    if run_p.returncode == 0 and run_p.stdout.strip():
+                        decoded, needs_resync = self._decode_run_at_payload(
+                            stdout_text=run_p.stdout,
+                            rel_path=baseline.rel_path,
+                            elapsed_ms=int((time.monotonic() - t0) * 1000),
+                            has_stripped_open_sorry=stripped_sorry,
+                        )
+                        if needs_resync and attempt == 0:
+                            continue
+                        if decoded is not None:
+                            return decoded
+                except Exception:
+                    break
 
         combined_body = (
             f"{prefix_tactic_body.rstrip()}\n  {candidate_tactic}"
@@ -453,7 +815,100 @@ class LeanKernelVerifier:
             allow_sorry=True,
         )
 
-    def _verify_via_warm_beam(
+    def probe_draft_sheet(
+        self,
+        *,
+        theorem_name: str,
+        theorem_signature: str,
+        tactic_body: str,
+        line_to_fitch_id: dict[int, str],
+        focus_body_line: int | None = None,
+    ) -> VerificationResult:
+        """Speculative row-edit probe: runs `lean-beam run-at --stdin` against the immutable Sequent
+        baseline (zero disk writes, parallelizable, zero handle invalidation).
+        """
+        _, _, beam_bin = find_lean_binaries()
+        static_errs = static_check_proof_body(tactic_body, allow_sorry=True)
+        if static_errs:
+            return VerificationResult(
+                verified=False,
+                kernel_available=bool(beam_bin),
+                elapsed_ms=0,
+                diagnostics=tuple(KernelDiagnostic(line=1, col=1, severity="error", message=m) for m in static_errs),
+                proof_state={"goals": []},
+                error_reason=static_errs[0],
+            )
+
+        if beam_bin and self.lean_env_dir.is_dir():
+            t0 = time.monotonic()
+            env = self._clean_lean_env()
+            root_arg = str(self.lean_env_dir)
+            col0_seq, stripped_sorry = _strip_trailing_open_sorry(_normalize_tactic_seq_col0(tactic_body))
+            has_any_sorry = stripped_sorry or bool(re.search(r"\bsorry\b", col0_seq))
+            focus_fitch_id = line_to_fitch_id.get(focus_body_line) if focus_body_line is not None else None
+
+            for attempt in range(2):
+                baseline = self._ensure_sequent_baseline(
+                    beam_bin=beam_bin,
+                    env=env,
+                    theorem_name=theorem_name,
+                    theorem_signature=theorem_signature,
+                    force_resync=(attempt > 0),
+                )
+                if baseline is None:
+                    break
+                try:
+                    run_p = subprocess.run(
+                        [
+                            beam_bin,
+                            "--root",
+                            root_arg,
+                            "run-at",
+                            baseline.rel_path,
+                            str(baseline.version),
+                            str(baseline.sorry_line_0),
+                            str(baseline.sorry_col_0),
+                            "--stdin",
+                        ],
+                        cwd=root_arg,
+                        env=env,
+                        input=col0_seq,
+                        capture_output=True,
+                        text=True,
+                        timeout=min(8.0, self.timeout_s),
+                        check=False,
+                    )
+                    if run_p.returncode == 0 and run_p.stdout.strip():
+                        decoded, needs_resync = self._decode_run_at_payload(
+                            stdout_text=run_p.stdout,
+                            rel_path=baseline.rel_path,
+                            elapsed_ms=int((time.monotonic() - t0) * 1000),
+                            focus_fitch_id=focus_fitch_id,
+                            focus_line=focus_body_line or 1,
+                            has_stripped_open_sorry=has_any_sorry,
+                        )
+                        if needs_resync and attempt == 0:
+                            continue
+                        if decoded is not None:
+                            # If an error occurred across multiple rows without a focused edit row, localize via CommitCheck
+                            has_err = any(d.severity == "error" for d in decoded.diagnostics)
+                            if has_err and focus_fitch_id is None and len(line_to_fitch_id) > 1:
+                                break
+                            return decoded
+                except Exception:
+                    break
+
+        return self.verify(
+            theorem_name=theorem_name,
+            theorem_signature=theorem_signature,
+            tactic_body=tactic_body,
+            line_to_fitch_id=line_to_fitch_id,
+            allow_sorry=True,
+        )
+
+    # --- Committed Proof & `#print axioms` Confirmation (`MathWarsLib/CommitCheck.lean`) ---
+
+    def _verify_commit_via_beam(
         self,
         *,
         beam_bin: str,
@@ -463,23 +918,21 @@ class LeanKernelVerifier:
         line_to_fitch_id: dict[int, str],
         allow_sorry: bool,
         imports: tuple[str, ...] = ("MathWarsLib",),
-        focus_body_line: int | None = None,
     ) -> VerificationResult | None:
-        """Stateless warm `lean-beam sync BeamScratch.lean --diagnostics all` check.
+        """Full declaration + `#print axioms` confirmation on dedicated `MathWarsLib/CommitCheck.lean`.
 
-        Keeping a single persistent `BeamScratch.lean` inside `lean_env_dir` preserves Lean LSP's
-        elaborated `import MathWarsLib` header snapshot across calls without retaining cross-request
-        proof session state.
+        Keeping `CommitCheck.lean` separate from `MathWarsLib/Sequents/<theorem>.lean` ensures
+        final commit checks never invalidate active MCTS handles on Sequent baselines.
         """
         if not self.lean_env_dir.is_dir():
             return None
         t0 = time.monotonic()
         env = self._clean_lean_env()
-        scratch_rel = "BeamScratch.lean"
-        scratch_file = self.lean_env_dir / scratch_rel
+        commit_rel = "MathWarsLib/CommitCheck.lean"
+        commit_file = self.lean_env_dir / commit_rel
         root_arg = str(self.lean_env_dir)
 
-        with self._beam_lock:
+        with self._commit_lock:
             if not self._ensure_beam_daemon(beam_bin, env):
                 return None
             source, body_start_line = assemble_verification_file(
@@ -489,9 +942,10 @@ class LeanKernelVerifier:
                 imports=imports,
             )
             try:
-                scratch_file.write_text(source, encoding="utf-8")
+                commit_file.parent.mkdir(parents=True, exist_ok=True)
+                commit_file.write_text(source, encoding="utf-8")
                 sync_p = subprocess.run(
-                    [beam_bin, "--root", root_arg, "sync", scratch_rel, "--diagnostics", "all"],
+                    [beam_bin, "--root", root_arg, "sync", commit_rel, "--diagnostics", "all"],
                     cwd=root_arg,
                     env=env,
                     capture_output=True,
@@ -505,7 +959,6 @@ class LeanKernelVerifier:
                 if not sync_outer.get("ok", True):
                     return None
                 res = sync_outer.get("result") if isinstance(sync_outer.get("result"), dict) else sync_outer
-                doc_ver = str(res.get("version", 1))
                 diag_block = res.get("diagnostics") or {}
                 items = diag_block.get("items") or []
                 readiness = res.get("readiness") or {}
@@ -553,7 +1006,7 @@ class LeanKernelVerifier:
                         )
                     )
 
-                for bmsg in readiness.get("blockingMessages") or readiness.get("blocking_messages") or []:
+                for bmsg in readiness.get("blocking_messages") or readiness.get("blockingMessages") or []:
                     if isinstance(bmsg, dict) and bmsg.get("message"):
                         diags.append(
                             KernelDiagnostic(
@@ -566,24 +1019,6 @@ class LeanKernelVerifier:
 
                 goal_summary = "\n\n".join(goal_chunks)[:1600]
                 proof_state = parse_lean_unsolved_goals_to_beam(goal_summary)
-
-                if focus_body_line is not None and not proof_state.get("goals"):
-                    lsp_line_0 = max(0, body_start_line + focus_body_line - 2)
-                    goals_p = subprocess.run(
-                        [beam_bin, "--root", root_arg, "goals", "before", scratch_rel, doc_ver, str(lsp_line_0), "2"],
-                        cwd=root_arg,
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=3.0,
-                        check=False,
-                    )
-                    if goals_p.returncode == 0 and goals_p.stdout.strip():
-                        g_outer = json.loads(goals_p.stdout)
-                        g_res = g_outer.get("result") if isinstance(g_outer.get("result"), dict) else g_outer
-                        ps_focus = enrich_beam_proof_state(g_res.get("proof_state") or g_res)
-                        if ps_focus.get("goals"):
-                            proof_state = ps_focus
 
                 cleaned_body = re.sub(r"/-.*?-/", "", tactic_body or "", flags=re.DOTALL)
                 cleaned_body = re.sub(r"--[^\n]*", "", cleaned_body)
@@ -631,51 +1066,6 @@ class LeanKernelVerifier:
             except Exception:
                 return None
 
-    def probe_draft_sheet(
-        self,
-        *,
-        theorem_name: str,
-        theorem_signature: str,
-        tactic_body: str,
-        line_to_fitch_id: dict[int, str],
-        focus_body_line: int | None = None,
-    ) -> VerificationResult:
-        """Stateless live row-edit probe: runs warm `lean-beam sync` + `goals before` when active,
-        falling back seamlessly to direct `LEAN_PATH` `lean --json`.
-        """
-        _, _, beam_bin = find_lean_binaries()
-        static_errs = static_check_proof_body(tactic_body, allow_sorry=True)
-        if static_errs:
-            return VerificationResult(
-                verified=False,
-                kernel_available=bool(beam_bin),
-                elapsed_ms=0,
-                diagnostics=tuple(KernelDiagnostic(line=1, col=1, severity="error", message=m) for m in static_errs),
-                proof_state={"goals": []},
-                error_reason=static_errs[0],
-            )
-
-        if beam_bin:
-            warm = self._verify_via_warm_beam(
-                beam_bin=beam_bin,
-                theorem_name=theorem_name,
-                theorem_signature=theorem_signature,
-                tactic_body=tactic_body,
-                line_to_fitch_id=line_to_fitch_id,
-                allow_sorry=True,
-                focus_body_line=focus_body_line,
-            )
-            if warm is not None:
-                return warm
-
-        return self.verify(
-            theorem_name=theorem_name,
-            theorem_signature=theorem_signature,
-            tactic_body=tactic_body,
-            line_to_fitch_id=line_to_fitch_id,
-            allow_sorry=True,
-        )
-
     def verify(
         self,
         *,
@@ -686,7 +1076,7 @@ class LeanKernelVerifier:
         allow_sorry: bool = False,
         imports: tuple[str, ...] = ("MathWarsLib",),
     ) -> VerificationResult:
-        """Verify `tactic_body` against locked `(theorem_name, theorem_signature)` via direct `lean --json`."""
+        """Confirm `tactic_body` against locked `(theorem_name, theorem_signature)` + `#print axioms`."""
         t0 = time.monotonic()
         static_errs = static_check_proof_body(tactic_body, allow_sorry=allow_sorry)
         if static_errs:
@@ -719,7 +1109,7 @@ class LeanKernelVerifier:
             )
 
         if beam_bin:
-            warm = self._verify_via_warm_beam(
+            warm = self._verify_commit_via_beam(
                 beam_bin=beam_bin,
                 theorem_name=theorem_name,
                 theorem_signature=theorem_signature,

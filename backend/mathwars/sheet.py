@@ -1168,6 +1168,65 @@ def run_all_sheet_passes(sheet: Sheet) -> None:
     assign_row_plot_colors(sheet)
 
 
+def _tokenize_sexpr_with_json(inner: str) -> list[str]:
+    """Tokenize an S-expression body while keeping quoted strings and balanced `{...}` / `[...]` JSON intact."""
+    tokens: list[str] = []
+    n = len(inner)
+    i = 0
+    while i < n:
+        while i < n and inner[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = inner[i]
+        if ch in ('"', "'"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if inner[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if inner[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            tokens.append(inner[i:j])
+            i = j
+        elif ch in ("{", "["):
+            close_ch = "}" if ch == "{" else "]"
+            depth = 0
+            in_str: str | None = None
+            j = i
+            while j < n:
+                c = inner[j]
+                if in_str:
+                    if c == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if c == in_str:
+                        in_str = None
+                else:
+                    if c in ('"', "'"):
+                        in_str = c
+                    elif c == ch:
+                        depth += 1
+                    elif c == close_ch:
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                j += 1
+            tokens.append(inner[i:j])
+            i = j
+        else:
+            j = i
+            while j < n and not inner[j].isspace():
+                j += 1
+            tokens.append(inner[i:j])
+            i = j
+    return tokens
+
+
 def parse_level2_op(raw_op: str | list[Any]) -> list[Any]:
     """Parse a JSON op array or S-expression into canonical op list."""
     if isinstance(raw_op, list):
@@ -1184,13 +1243,18 @@ def parse_level2_op(raw_op: str | list[Any]) -> list[Any]:
         inner = s[1:-1].strip()
     else:
         inner = s
-    tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', inner)
+    tokens = _tokenize_sexpr_with_json(inner)
     if not tokens:
         raise ValueError("Empty S-expression op")
     out: list[Any] = []
     for idx, tok in enumerate(tokens):
         if (tok.startswith('"') and tok.endswith('"')) or (tok.startswith("'") and tok.endswith("'")):
             out.append(tok[1:-1])
+        elif idx > 0 and ((tok.startswith("{") and tok.endswith("}")) or (tok.startswith("[") and tok.endswith("]"))):
+            try:
+                out.append(json.loads(tok))
+            except Exception:
+                out.append(tok)
         elif idx == 0:
             out.append(tok if tok.startswith("@") else f"@{tok}")
         elif tok.lower() == "true":
@@ -1206,7 +1270,35 @@ def parse_level2_op(raw_op: str | list[Any]) -> list[Any]:
     return out
 
 
-def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
+def _resolve_cell_id(cells: list[Cell], selector: str) -> str | None:
+    """Resolve a cell target selector by exact `id`, exact `label`, or open `'goal'` alias."""
+    sel = (selector or "").strip()
+    if not sel:
+        return None
+    for c in cells:
+        if c.id == sel:
+            return c.id
+    for c in cells:
+        if c.label and c.label == sel:
+            return c.id
+    if sel == "goal":
+        for c in reversed(cells):
+            if c.role == "goal" and _is_open_hole_fields(c.role, c.rule, c.tactic):
+                return c.id
+        for c in reversed(cells):
+            if c.role == "goal":
+                return c.id
+    return None
+
+
+def _insert_pos_before_open_goal(cells: list[Cell]) -> int:
+    """Insert intermediate steps before a trailing open `role == 'goal'` hole rather than after `sorry`."""
+    if cells and cells[-1].role == "goal" and _is_open_hole_fields(cells[-1].role, cells[-1].rule, cells[-1].tactic):
+        return len(cells) - 1
+    return len(cells)
+
+
+def reduce_sheet(sheet: Sheet, raw_op: list[Any] | str) -> Sheet:
     """Pure state-machine transition `reduce(Sheet, Op) -> Sheet'`."""
     op = parse_level2_op(raw_op)
     tag = str(op[0]).lower()
@@ -1263,16 +1355,29 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
         cell = Cell.from_dict({"id": new_id, "plotted": bool(payload.get("plotted", True)), **payload})
         insert_after = payload.get("after_id")
         if insert_after:
-            pos = next((i + 1 for i, x in enumerate(next_sheet.cells) if x.id == insert_after), len(next_sheet.cells))
+            resolved_after = _resolve_cell_id(next_sheet.cells, str(insert_after))
+            pos = next(
+                (i + 1 for i, x in enumerate(next_sheet.cells) if x.id == resolved_after),
+                len(next_sheet.cells),
+            )
             next_sheet.cells.insert(pos, cell)
+        elif cell.role != "goal":
+            next_sheet.cells.insert(_insert_pos_before_open_goal(next_sheet.cells), cell)
         else:
             next_sheet.cells.append(cell)
 
     elif tag == "@edit" and len(op) >= 3:
-        target_id = str(op[1])
-        updates = op[2] if isinstance(op[2], dict) else {"formula": str(op[2])}
+        resolved_id = _resolve_cell_id(next_sheet.cells, str(op[1]))
+        if isinstance(op[2], dict):
+            updates: dict[str, Any] = op[2]
+        elif len(op) >= 5:
+            updates = {"formula": str(op[2]), "rule": str(op[3]), "tactic": str(op[4])}
+        elif len(op) == 4:
+            updates = {"rule": str(op[2]), "tactic": str(op[3])}
+        else:
+            updates = {"formula": str(op[2])}
         for c in next_sheet.cells:
-            if c.id == target_id:
+            if resolved_id is not None and c.id == resolved_id:
                 for k, v in updates.items():
                     if k == "formula":
                         c.formula = str(v)
@@ -1294,18 +1399,26 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
                 break
 
     elif tag == "@delete" and len(op) >= 2:
-        target_id = str(op[1])
+        resolved_id = _resolve_cell_id(next_sheet.cells, str(op[1]))
         next_sheet.cells = [
             c
             for c in next_sheet.cells
-            if not (c.id == target_id and not (c.depth == 0 and c.role in ("domain", "hypothesis")))
+            if not (
+                resolved_id is not None
+                and c.id == resolved_id
+                and not (c.depth == 0 and c.role in ("domain", "hypothesis"))
+            )
         ]
 
     elif tag == "@indent" and len(op) >= 3:
-        target_id = str(op[1])
+        resolved_id = _resolve_cell_id(next_sheet.cells, str(op[1]))
         delta = int(op[2])
         for c in next_sheet.cells:
-            if c.id == target_id and not (c.depth == 0 and c.role in ("domain", "hypothesis")):
+            if (
+                resolved_id is not None
+                and c.id == resolved_id
+                and not (c.depth == 0 and c.role in ("domain", "hypothesis"))
+            ):
                 c.depth = max(0, min(6, c.depth + delta))
                 break
 
@@ -1334,7 +1447,8 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
             plotted=True,
             hole_kind="empty_hole",
         )
-        next_sheet.cells.extend([hyp, step])
+        pos = _insert_pos_before_open_goal(next_sheet.cells)
+        next_sheet.cells[pos:pos] = [hyp, step]
 
     elif tag == "@domain" and len(op) >= 4:
         vname = str(op[1])
@@ -1372,8 +1486,8 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
             next_sheet.cells.insert(0, dc)
 
     elif tag == "@plot" and len(op) >= 2:
-        targets = [str(x) for x in op[1]] if isinstance(op[1], list) else [str(op[1])]
-        target_set = set(targets)
+        raw_targets = [str(x) for x in op[1]] if isinstance(op[1], list) else [str(op[1])]
+        target_set = {rid for t in raw_targets if (rid := _resolve_cell_id(next_sheet.cells, t)) is not None}
         explicit_val = bool(op[2]) if len(op) > 2 else None
         for c in next_sheet.cells:
             if c.id in target_set:
@@ -1381,9 +1495,9 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
 
     elif tag in ("@negate", "@invert") and len(op) >= 2:
         run_all_sheet_passes(next_sheet)
-        target_id = str(op[1])
+        resolved_id = _resolve_cell_id(next_sheet.cells, str(op[1]))
         for c in next_sheet.cells:
-            if c.id != target_id:
+            if resolved_id is None or c.id != resolved_id:
                 continue
             if c.counterexample is not None and c.witness is not None:
                 msg = (

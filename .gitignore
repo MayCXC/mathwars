@@ -12,6 +12,9 @@ __pycache__/
 *.db-shm
 lean_env/.lake/
 lean_env/BeamProbe_*.lean
+lean_env/BeamScratch.lean
+lean_env/MathWarsLib/Sequents/
+lean_env/MathWarsLib/CommitCheck.lean
 frontend/node_modules/
 frontend/dist/
 .DS_Store
