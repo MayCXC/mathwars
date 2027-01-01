@@ -1,9 +1,4 @@
-"""Explanaria + SymPy Symbolic Algebra Engine (MathJSON-native, exact Rational 4VL probe).
-
-Uses SymPy safely (no raw `eval`) and emits normative MathJSON (`https://cortexjs.io/math-json/`)
-on every symbolic pod and plot series so Flutter's Option A widget renderer and 60fps
-Explanaria grapher require zero client-side string parser.
-"""
+"""Symbolic algebra and exact rational witness engine over normative MathJSON."""
 
 from __future__ import annotations
 
@@ -122,7 +117,7 @@ def evaluate_algebra_repl(
     x_max: float = 8.0,
     samples: int = 240,
 ) -> dict[str, Any]:
-    """Compute symbolic MathJSON pods + exact Belnap 4VL witness probe + Explanaria plot series."""
+    """Compute symbolic MathJSON pods, exact rational witness probe, and curve samples."""
     raw = (expression or "").strip()
     if not raw:
         raise ValueError("Empty expression")
@@ -136,7 +131,7 @@ def evaluate_algebra_repl(
     pods: list[dict[str, Any]] = []
     plot_series: list[dict[str, Any]] = []
     counterexample: dict[str, Any] | None = None
-    val4 = "N"
+    status = "undecided"
     w_pos: dict[str, str] | None = None
     w_neg: dict[str, str] | None = None
     suggested_lean_step: str = ""
@@ -179,10 +174,10 @@ def evaluate_algebra_repl(
                 }
             )
 
-        val4, w_pos, w_neg, counterexample = _probe_relation_exact(rel_mj, op, lhs, rhs, free_syms)
+        status, w_pos, w_neg, counterexample = _probe_relation_exact(rel_mj, op, lhs, rhs, free_syms)
 
         if op in ("=", "==") and diff == 0:
-            val4 = "T"
+            status = "proved"
             pods.append(
                 {
                     "title": "Symbolic Identity",
@@ -210,11 +205,14 @@ def evaluate_algebra_repl(
             ce_str = ", ".join(f"{k}={v}" for k, v in counterexample["assignment"].items())
             pods.append(
                 {
-                    "title": f"4VL Witness ({'Refuted (F)' if val4 == 'F' else 'Overdetermined (B)'})",
+                    "title": f"Countermodel Witness ({'Refuted' if status == 'refuted' else 'Undecidable from Γ'})",
                     "math_json": ["NotEqual", counterexample["lhs"], counterexample["rhs"]]
                     if op in ("=", "==")
                     else [_rel_head(op), counterexample["lhs"], counterexample["rhs"]],
-                    "latex": rf"\mathrm{{Fails\ at\ }} {ce_str}\; (\mathrm{{LHS}}={counterexample['lhs']}, \mathrm{{RHS}}={counterexample['rhs']})",
+                    "latex": (
+                        rf"\mathrm{{Fails\ at\ }} {ce_str}\; "
+                        rf"(\mathrm{{LHS}}={counterexample['lhs']}, \mathrm{{RHS}}={counterexample['rhs']})"
+                    ),
                     "text": f"Fails at {ce_str} (LHS={counterexample['lhs']}, RHS={counterexample['rhs']})",
                 }
             )
@@ -296,7 +294,7 @@ def evaluate_algebra_repl(
     return {
         "expression": raw,
         "math_json": expr_to_mathjson(raw),
-        "val4": val4,
+        "status": status,
         "w_pos": w_pos,
         "w_neg": w_neg,
         "pods": pods,
@@ -344,9 +342,9 @@ def _probe_relation_exact(
     rhs: sp.Expr,
     free_syms: list[sp.Symbol],
 ) -> tuple[str, dict[str, str] | None, dict[str, str] | None, dict[str, Any] | None]:
-    """Exact rational Belnap A4 sweep over integer + half-integer grid (zero IEEE-754 rounding)."""
+    """Exact rational domain witness sweep over integer and half-integer points."""
     if not free_syms or len(free_syms) > 3:
-        return "N", None, None, None
+        return "undecided", None, None, None
     grid = (
         Fraction(0),
         Fraction(1),
@@ -392,10 +390,10 @@ def _probe_relation_exact(
             break
 
     if w_neg is not None and w_pos is None:
-        return "F", w_pos, w_neg, ce_payload
+        return "refuted", w_pos, w_neg, ce_payload
     if w_neg is not None and w_pos is not None:
-        return "B", w_pos, w_neg, ce_payload
-    return "N", w_pos, w_neg, None
+        return "undecidable", w_pos, w_neg, ce_payload
+    return "undecided", w_pos, w_neg, None
 
 
 def _sample_curve(

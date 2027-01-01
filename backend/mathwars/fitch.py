@@ -164,6 +164,8 @@ def _rule_to_lean_tactic(line: FitchLine) -> str:
     rule = (line.rule or "").strip().lower()
     refs = [r.strip() for r in line.refs if r.strip()]
 
+    if rule in ("?", "hole", "open", "sorry"):
+        return "sorry"
     if rule in ("omega", "grind", "linarith", "ring", "simp", "decide", "rfl", "trivial", "assumption"):
         return rule
     if rule in ("reit", "reiterate", "exact"):

@@ -59,7 +59,7 @@ class DagStepRequest(BaseModel):
     sequent_id: str
     parent_state_id: str | None = None
     op: str | list[Any]
-    verify_kernel: bool = False
+    verify_kernel: bool = True
 
 
 class DagMctsRequest(BaseModel):
@@ -308,8 +308,8 @@ def create_app(
 
     @app.post("/api/dag/step")
     def dag_step(req: DagStepRequest, request: Request, response: Response) -> dict[str, Any]:
-        get_or_issue_solver_id(request, response)
-        seq = mw_store.get_sequent(req.sequent_id)
+        sid = get_or_issue_solver_id(request, response)
+        seq = mw_store.get_sequent(req.sequent_id, solver_id=sid)
         if seq is None:
             raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
         try:
@@ -321,9 +321,66 @@ def create_app(
                 raw_op=req.op,
                 verify_kernel=req.verify_kernel,
             )
+            auto_solved = False
+            solution_id: str | None = None
+            ver_obj = node.get("verification") or {}
+            has_open_hole = any(
+                c.get("rule") in ("?", "hole", "open", "sorry") or c.get("tactic") in ("?", "sorry")
+                for c in (node.get("sheet", {}).get("cells") or ())
+                if c.get("role") in ("claim", "calc", "goal")
+            )
+            if req.verify_kernel and ver_obj.get("verified") and not has_open_hole:
+                body = node.get("lean_body") or ""
+                strict_ver = mw_verifier.verify(
+                    theorem_name=seq["theorem_name"],
+                    theorem_signature=seq["theorem_signature"],
+                    tactic_body=body,
+                    allow_sorry=False,
+                )
+                if strict_ver.verified:
+                    sheet_obj = Sheet.from_dict(node["sheet"])
+                    mark_sheet_kernel_verified(sheet_obj, full_verified=True)
+                    scope_obj = sheet_to_fitch_scope(sheet_obj)
+                    node = mw_store.upsert_proof_node(
+                        {
+                            **node,
+                            "sheet": sheet_obj.to_dict(),
+                            "verification": strict_ver.to_dict(),
+                        }
+                    )
+                    metrics = compute_proof_metrics(body, scope_obj, list(strict_ver.axioms))
+                    rubric = mw_gemini.score_proof_rubric(
+                        theorem_signature=seq["theorem_signature"],
+                        lean_body=body,
+                    )
+                    emb, emb_src = mw_gemini.embed_proof_style(
+                        lean_body=body,
+                        fitch_summary=scope_obj.title,
+                        rubric=rubric,
+                        channel="web",
+                    )
+                    sol = mw_store.record_verified_submission(
+                        sequent_id=req.sequent_id,
+                        theorem_signature=seq["theorem_signature"],
+                        solver_id=sid,
+                        author_label="",
+                        lean_body=body,
+                        sheet_dict=node["sheet"],
+                        fitch_tree=scope_obj.to_dict(),
+                        metrics=metrics,
+                        embedding=emb,
+                        embedding_source=emb_src,
+                        rubric=rubric,
+                        commentary="",
+                        channel="web",
+                    )
+                    auto_solved = True
+                    solution_id = sol["id"]
             return {
                 "node": node,
                 "nodes": mw_store.list_proof_nodes(req.sequent_id),
+                "auto_solved": auto_solved,
+                "solution_id": solution_id,
             }
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -379,7 +436,7 @@ def create_app(
             "fitch_tree": scope.to_dict(),
         }
 
-    # --- Explanaria + SymPy Algebra Engine ---
+    # --- Symbolic Algebra & Witness Engine ---
 
     @app.post("/api/algebra/eval")
     def algebra_eval(req: AlgebraRequest) -> dict[str, Any]:
@@ -739,8 +796,8 @@ def create_app(
             final_sid = new_sid or node["state_id"]
             return {
                 "interaction_id": req.previous_interaction_id,
-                "model": "homoiconic-reducer",
-                "reply": f"Applied `{user_msg}` -> Proof-DAG state `{final_sid[:8]}` (4VL: {out.get('val4_summary')}).",
+                "model": "dag-reducer",
+                "reply": f"Applied `{user_msg}` -> Proof-DAG state `{final_sid[:8]}` ({out.get('status_summary')}).",
                 "tool_traces": [
                     {
                         "tool": "step_proof_dag",
@@ -759,13 +816,13 @@ def create_app(
             f"- [{m['title']}] {m['content']}" + (f" (`{m['formula']}`)" if m.get("formula") else "") for m in memories
         )
         system_ctx = (
-            "You are the built-in MathWars Formal Agent connected directly to the live MCP tools, "
-            "Belnap A4 4VL domain evaluator, Proof-DAG CRDT, and zero-trust Lean 4.37.1 kernel "
+            "You are the MathWars formal verification assistant connected to MCP tools, "
+            "exact rational domain witness evaluation, the Proof-DAG CRDT, and Lean 4.37.1 "
             "(Core + MathWarsLib, NO Mathlib, NO sorry; available tactics include intro, have, calc, "
             "omega, grind, simp, rw, induction, rcases, by_cases, exact).\n"
             f"{HOMOICONIC_OPS_SPEC}\n"
             f"Active Sequent: `{seq['title']}` (`theorem {seq['theorem_name']} {seq['theorem_signature']}`)\n"
-            f"Active Proof-DAG State `{node['state_id']}`:\n```\n{node['sheet'].get('homoiconic_fitch', '')}\n```\n"
+            f"Active Proof-DAG State `{node['state_id']}`:\n```\n{node['sheet'].get('fitch_text', '')}\n```\n"
             f"Current Lean Body:\n```lean\n{node.get('lean_body', '')}\n```\n"
             + (f"Solver Persistent Memory:\n{mem_lines}\n" if mem_lines else "")
             + "Use MCP tools (`explore_algebra`, `step_proof_dag`, `check_proof`, `search_proof_mcts`, "

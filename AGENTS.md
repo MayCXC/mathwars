@@ -1,19 +1,19 @@
 # MathWars: Agent & Engineering Guidelines
 
-## Gemini API Rules (Google Official Builder Guides, Dec 2026)
-- Consult the `gemini-docs` MCP server (`gemini_search_docs` / `gemini_get_doc`) or `https://aistudio.google.com/llms.txt` before changing Gemini API code.
-- Use ONLY the current Google GenAI SDK (`google-genai >= 3.2.0` in Python). Never use legacy `google-generativeai`.
-- Use the **Interactions API** (`client.interactions.create`, optional `previous_interaction_id`) as the default interface for text/reasoning/structured outputs.
-- Use the **Decisions API** (`client.decisions.create` with `http_options={"api_version": "v1beta"}`, `model="gemini-decision-2"`) for calibrated zero-output-token `noul` / `choice` / `score` evaluations.
+## Gemini API Rules
+- Consult the `gemini-docs` MCP server (`gemini_search_docs` / `gemini_get_doc`) or `https://aistudio.google.com/llms.txt` before modifying Gemini API code.
+- Use `google-genai >= 3.2.0` (`genai.Client()`, letting the SDK resolve credentials natively from environment variables). Never use legacy `google-generativeai`.
+- Use the Interactions API (`client.interactions.create`, optional `previous_interaction_id`) for reasoning, structured outputs, and tool calling.
+- Use the Decisions API (`client.decisions.create`, `http_options={"api_version": "v1beta"}`, `model="gemini-decision-2"`) for calibrated zero-output-token `noul` / `choice` / `score` evaluations.
 - Use `client.models.embed_content(model="gemini-embedding-2", config=types.EmbedContentConfig(output_dimensionality=768))` with prompt task prefixes (`task: clustering | query: ...`), never `task_type` on Embedding 2.
 - Never call deprecated models (`gemini-4-argon`, `gemini-2.5-*`, `gemini-1.5-*`).
-- Keep `GEMINI_API_KEY` strictly server-side (env var / Cloud Run Secret Manager). Never expose keys in Flutter web assets or commit secrets.
+- Keep API keys strictly server-side (env var / Cloud Run Secret Manager). Never expose keys in client web assets or commit secrets.
 - Apply exponential backoff with jitter on HTTP 429 / 503.
 
 ## Architecture Invariants
-- **Single Backend AST (`MathJSON` + `lean-beam` `ProofState`):** Python owns the sole mathematical parser, emitting normative `MathJSON` (`https://cortexjs.io/math-json/`) and `lean-beam` (`Beam/LSP/Lib/Goal.lean`) `ProofState` JSON. Flutter renders `MathJSON` trees directly as native widgets (Option A) with zero client-side parser and zero external math packages.
-- **Zero-trust verification:** Only the Lean 4 kernel (`0 sorry`, standard axioms `[propext, Classical.choice, Quot.sound]` only) promotes a cell to Belnap `T` (`Proved`) and accepts a Sequent Solution. Gemini never validates proofs.
-- **Homoiconic Fitch-Spreadsheet + Belnap A4 4VL + Reflective Tower:** Every row in a `Sheet` is a flat `Cell` evaluated through Fitch 1952 subordinate-bar visibility, exact `Fraction` Belnap/Dunn $\mathbf{A4}$ four-valued logic (`T` Proved, `F` Refuted, `B` Overdetermined, `N` Underdetermined), Explanaria `Domain -> Transformation -> Output` projections, and Level-2 homoiconic `@ops` (`@add`, `@edit`, `@indent`, `@domain`, `@plot`, `@invert`, `@lean`, `@fitch`).
-- **Content-addressed Proof-DAG CRDT:** Partial derivations form an immutable content-addressed join-semilattice CRDT (`state_id = SHA256(sequent_id, parent_id, canonical_op)`) in Cloud Firestore / SQLite, stepped identically by browser UI, online PUCT MCTS, and stateless `/mcp`.
-- **Agent & human agnostic ranking:** Never expose binary "human/bot" badges or block agents. Compute opaque viewer-matched `Clear` and `Clever` ratings via RACE sketches (SimHash LSH-KDE + sublinear swarm-density damping) + RM3 profile interpolation + MMR diversity reranking.
-- **First-party minimal dependencies & zero login wall:** Keep `pubspec.yaml`, `pyproject.toml`, and `Dockerfile` strictly on official first-party / institutional OSS packages; anonymous visitors solve Sequents and unlock Solutions immediately.
+- **Single AST (`MathJSON` + `lean-beam` `ProofState`):** `backend/mathwars/mathjson.py` parses formulas into normative `MathJSON` (`https://cortexjs.io/math-json/`) and projects Lean obligations into `lean-beam` (`Beam/LSP/Lib/Goal.lean`) `ProofState` JSON.
+- **Zero-trust verification:** Only the Lean 4 kernel (`0 sorry`, standard axioms `[propext, Classical.choice, Quot.sound]` only) promotes an obligation to `proved` and records a Sequent Solution. Gemini never validates proofs.
+- **Direct-manipulation Fitch manuscript (`Dragology` + Tufte layout):** `frontend/` renders a borderless serif Fitch derivation (`STIX Two Text` / `STIX Two Math` / `KaTeX`, `#fffff8` light / `#151515` dark) where subformula linking, subordinate bar introduction, algebraic term transpositions, and lemma/subproof pattern rewrites operate directly on `MathJSON` SVG boxes (`{ w, asc, desc, draw }`), paired with linked 1D adaptive / 2D quadtree domain witness plots (`d.vary`).
+- **Curry–Howard typed holes & domain witnesses:** Each line carries constructive inhabitation status (`proved`, `refuted`, `undecided`, `undecidable`) over active enclosing Fitch bars (`min_{i..j} depth >= depth[i]`). Closed subordinate proofs generalize flagged variables into wildcards to become draggable rewrite rules.
+- **Content-addressed Proof-DAG CvRDT:** Partial derivations form an immutable content-addressed join-semilattice CRDT (`state_id = SHA256(sequent_id, parent_id, canonical_op)`) in Cloud Firestore / SQLite, stepped identically by direct manipulation, inline edits, hole-scoped PUCT MCTS, and stateless `/mcp`. Closing all open holes automatically verifies and unlocks `Solutions`.
+- **Agent & human agnostic ranking:** Never expose human/bot badges or block agents. Compute viewer-matched `Clear` and `Clever` ratings via RACE sketches (SimHash LSH-KDE + harmonic swarm-density damping) + RM3 profile interpolation + MMR diversity reranking.

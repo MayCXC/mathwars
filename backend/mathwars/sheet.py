@@ -1,21 +1,4 @@
-"""Single homoiconic Fitch-Spreadsheet + Belnap A4 4VL + Explanaria + Reflective Tower reducer.
-
-Follows the Ueyama decomposition (`chibicc` uniform flat record + `#day43` recursive descent +
-`mold` decoupled flat-array passes) unified with:
-- Frederic Fitch (*Symbolic Logic*, 1952): Hypotheses, Flagged variables, Subordinate Proofs,
-  Direct Consequences, and Reiterations (`Reit`).
-- Explanaria (`Domain -> Transformation -> Output`): Flagged variables define `Domain` intervals;
-  `let` and plotted `claim` rows define `Transformation -> Output` series over `MathJSON`.
-- Belnap & Dunn (`A Useful Four-Valued Logic`, 1977) bilattice A4:
-    * `T` (`Proved`)         : Lean 4 kernel verified (`0 sorry`, standard axioms)
-    * `F` (`Refuted`)        : Exact countermodel `w_neg` found with no `w_pos` (universally false on Γ)
-    * `B` (`Overdetermined`) : Both `w_pos` (Γ ∧ φ) and `w_neg` (Γ ∧ ¬φ) exist (independent of Γ / missing premise),
-                               or contradiction reached inside a `¬I` subordinate proof
-    * `N` (`Underdetermined`): No countermodel found yet; awaiting formal kernel proof
-- Nada Amin / Kenichi Asai Reflective Tower (`Black` / `Purple` Level-2 `@ops`):
-  `["@add", ...]`, `["@edit", ...]`, `["@delete", ...]`, `["@indent", ...]`,
-  `["@domain", ...]`, `["@plot", ...]`, `["@invert", ...]`, `["@lean", ...]`, `["@fitch", ...]`.
-"""
+"""Flat Fitch derivation reducer with Curry-Howard typed holes, exact rational witnesses, and rule extraction."""
 
 from __future__ import annotations
 
@@ -46,14 +29,62 @@ from .mathjson import (
 )
 
 CellRole = Literal["domain", "hypothesis", "let", "claim", "calc", "goal"]
-Val4 = Literal["T", "F", "B", "N"]
+JudgmentStatus = Literal["proved", "refuted", "undecided", "undecidable"]
 
-VAL4_LABELS: dict[str, str] = {
-    "T": "Proved",
-    "F": "Refuted",
-    "B": "Overdetermined",
-    "N": "Underdetermined",
+STATUS_LABELS: dict[str, str] = {
+    "proved": "Proved",
+    "refuted": "Refuted",
+    "undecided": "Undecided",
+    "undecidable": "Undecidable from Γ",
 }
+
+THEORY_RULES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "rule_sub_sq",
+        "label": "(u − v)² = u² − 2uv + v²",
+        "wildcards": ["u", "v"],
+        "from_math_json": expr_to_mathjson("(u - v) * (u - v)"),
+        "to_math_json": expr_to_mathjson("u * u - 2 * u * v + v * v"),
+        "formula": "∀ u v : Int, (u - v) * (u - v) = u * u - 2 * u * v + v * v",
+        "lean_lemma": "MathWars.int_sub_sq",
+    },
+    {
+        "id": "rule_add_sq",
+        "label": "(u + v)² = u² + 2uv + v²",
+        "wildcards": ["u", "v"],
+        "from_math_json": expr_to_mathjson("(u + v) * (u + v)"),
+        "to_math_json": expr_to_mathjson("u * u + 2 * u * v + v * v"),
+        "formula": "∀ u v : Int, (u + v) * (u + v) = u * u + 2 * u * v + v * v",
+        "lean_lemma": "MathWars.int_add_sq",
+    },
+    {
+        "id": "rule_diff_sq",
+        "label": "u² − v² = (u − v)(u + v)",
+        "wildcards": ["u", "v"],
+        "from_math_json": expr_to_mathjson("u * u - v * v"),
+        "to_math_json": expr_to_mathjson("(u - v) * (u + v)"),
+        "formula": "∀ u v : Int, u * u - v * v = (u - v) * (u + v)",
+        "lean_lemma": "MathWars.int_sq_sub_sq",
+    },
+    {
+        "id": "rule_sq_nonneg",
+        "label": "0 ≤ u²",
+        "wildcards": ["u"],
+        "from_math_json": "Nothing",
+        "to_math_json": expr_to_mathjson("0 <= u * u"),
+        "formula": "0 ≤ (a - b) * (a - b)",
+        "lean_lemma": "MathWars.int_sq_nonneg",
+    },
+    {
+        "id": "rule_am_gm",
+        "label": "2uv ≤ u² + v²",
+        "wildcards": ["u", "v"],
+        "from_math_json": "Nothing",
+        "to_math_json": expr_to_mathjson("2 * u * v <= u * u + v * v"),
+        "formula": "2 * a * b ≤ a * a + b * b",
+        "lean_lemma": "MathWars.int_am_gm",
+    },
+)
 
 
 def _fmt_frac(val: Fraction | bool) -> str:
@@ -66,7 +97,7 @@ def _fmt_frac(val: Fraction | bool) -> str:
 
 @dataclass
 class DomainSpec:
-    """Explanaria `EXP.Area` / Fitch 1952 flagged variable `[x : Sort in lo..hi]`."""
+    """Fitch 1952 flagged variable `[x : Sort in lo..hi]`."""
 
     var: str
     sort: str = "Integers"  # "NaturalNumbers" | "Integers" | "Rationals" | "RealNumbers"
@@ -111,7 +142,7 @@ class DomainSpec:
 
 @dataclass
 class Cell:
-    """Uniform flat row record in a MathWars Fitch-Spreadsheet (`chibicc` / `mold` style)."""
+    """Uniform flat row record in a Fitch derivation."""
 
     id: str
     depth: int = 0
@@ -125,7 +156,7 @@ class Cell:
     domain: DomainSpec | None = None
     math_json: MathJson = "Nothing"
     latex: str = ""
-    val4: Val4 = "N"
+    status: JudgmentStatus = "undecided"
     w_pos: dict[str, str] | None = None
     w_neg: dict[str, str] | None = None
     scope_error: str = ""
@@ -179,8 +210,8 @@ class Cell:
             "tactic": self.tactic,
             "plotted": self.plotted,
             "domain": self.domain.to_dict() if self.domain else None,
-            "val4": self.val4,
-            "val4_label": VAL4_LABELS.get(self.val4, "Underdetermined"),
+            "status": self.status,
+            "status_label": STATUS_LABELS.get(self.status, "Undecided"),
             "w_pos": self.w_pos,
             "w_neg": self.w_neg,
             "scope_error": self.scope_error,
@@ -190,6 +221,10 @@ class Cell:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Cell:
         dom = DomainSpec.from_dict(data["domain"]) if isinstance(data.get("domain"), dict) else None
+        raw_st = data.get("status")
+        if raw_st not in ("proved", "refuted", "undecided", "undecidable"):
+            legacy = {"T": "proved", "F": "refuted", "B": "undecidable", "N": "undecided"}
+            raw_st = legacy.get(str(data.get("val4") or "N"), "undecided")
         c = cls(
             id=str(data.get("id") or "c0"),
             depth=max(0, int(data.get("depth", 0))),
@@ -201,7 +236,7 @@ class Cell:
             tactic=str(data.get("tactic") or ""),
             plotted=bool(data.get("plotted", False)),
             domain=dom,
-            val4=data.get("val4") if data.get("val4") in ("T", "F", "B", "N") else "N",
+            status=raw_st,
             w_pos=dict(data["w_pos"]) if isinstance(data.get("w_pos"), dict) else None,
             w_neg=dict(data["w_neg"]) if isinstance(data.get("w_neg"), dict) else None,
             scope_error=str(data.get("scope_error") or ""),
@@ -213,7 +248,7 @@ class Cell:
 
 @dataclass
 class Sheet:
-    """Flat homoiconic Fitch-Spreadsheet state."""
+    """Flat Fitch derivation state."""
 
     theorem_name: str = ""
     theorem_signature: str = ""
@@ -236,9 +271,10 @@ class Sheet:
             if any(c.role == "hypothesis" and c.depth == 0 for c in self.cells)
             else "categorical",
             "cells": [c.to_dict() for c in self.cells],
-            "homoiconic_fitch": format_homoiconic_fitch(self),
+            "fitch_text": format_homoiconic_fitch(self),
             "plot_specs": extract_plot_specs(self),
-            "val4_summary": summarize_val4(self),
+            "rules": extract_active_rules(self),
+            "status_summary": summarize_status(self),
             "last_op": self.last_op,
             "reflection_log": self.reflection_log,
         }
@@ -310,7 +346,7 @@ def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
                     label=nm,
                     rule="Flagged",
                     domain=DomainSpec(var=nm, sort=sort_name, lo=lo, hi=hi, num_items=n_items),
-                    val4="T",
+                    status="proved",
                 )
                 c.refresh_projections()
                 cells.append(c)
@@ -324,7 +360,7 @@ def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
                     label=nm,
                     formula=typ,
                     rule="Hypothesis",
-                    val4="T",
+                    status="proved",
                 )
                 c.refresh_projections()
                 cells.append(c)
@@ -384,7 +420,19 @@ def fitch_scope_to_sheet(
                 out.append(c)
 
     walk(root, 0)
-    # Auto-enable plotting on the first algebraic inequality/equation cell if domains exist
+    if goal_str and not any(c.role in ("claim", "calc", "goal") for c in out):
+        goal_cell = Cell(
+            id="goal",
+            depth=0,
+            role="goal",
+            formula=goal_str,
+            rule="?",
+            tactic="sorry",
+            status="undecided",
+        )
+        goal_cell.refresh_projections()
+        out.append(goal_cell)
+
     has_num_domain = any(c.role == "domain" and c.domain and c.domain.sort != "Booleans" for c in out)
     if has_num_domain and not any(c.plotted for c in out):
         for c in out:
@@ -683,7 +731,7 @@ def pass_scope_visibility(sheet: Sheet) -> None:
         id_to_idx[cell.id] = idx
 
 
-# --- Pass 3: Belnap / Dunn A4 Four-Valued Logic Exact Domain Sweep ---
+# --- Pass 3: Constructive Curry-Howard & Exact Domain Witness Sweep ---
 
 
 def _active_enclosing_cells(cells: list[Cell], upto_idx: int) -> list[Cell]:
@@ -696,22 +744,21 @@ def _active_enclosing_cells(cells: list[Cell], upto_idx: int) -> list[Cell]:
     return active
 
 
-def pass_belnap_4vl(sheet: Sheet) -> None:
-    """Evaluate every claim/goal cell in Belnap's A4 lattice (`T`, `F`, `B`, `N`) in exact `Fraction`s."""
+def pass_domain_witnesses(sheet: Sheet) -> None:
+    """Evaluate open claims/goals over active scope domains in exact rational arithmetic."""
     for idx, cell in enumerate(sheet.cells):
         cell.refresh_projections()
         if cell.role in ("domain", "hypothesis"):
-            cell.val4 = "T"
+            cell.status = "proved"
             cell.w_pos = None
             cell.w_neg = None
             continue
         if cell.role == "let":
-            cell.val4 = "N"
+            cell.status = "undecided"
             cell.w_pos = None
             cell.w_neg = None
             continue
-        # Preserve kernel-verified `T` unless scope_error invalidated it
-        if cell.val4 == "T" and not cell.scope_error:
+        if cell.status == "proved" and not cell.scope_error:
             continue
 
         active = _active_enclosing_cells(sheet.cells, idx)
@@ -730,7 +777,6 @@ def pass_belnap_4vl(sheet: Sheet) -> None:
             elif ac.role == "hypothesis" and ac.math_json != "Nothing":
                 hyp_exprs.append(ac.math_json)
 
-        # Auto-infer default Integer/Boolean domains for free symbols not explicitly flagged
         free_syms = collect_free_symbols(cell.math_json)
         for h_mj in hyp_exprs:
             free_syms |= collect_free_symbols(h_mj)
@@ -741,10 +787,9 @@ def pass_belnap_4vl(sheet: Sheet) -> None:
             else:
                 domains[sym] = [Fraction(v) for v in (0, 1, -1, 2, -2, 3, -3)]
 
-        # Cap combinatorial product at 4 variables (~400 grid points max -> <1ms)
         var_names = list(domains.keys())[:4]
         if any(s not in var_names and s not in let_names for s in collect_free_symbols(cell.math_json)):
-            cell.val4 = "N"
+            cell.status = "undecided"
             cell.w_pos = None
             cell.w_neg = None
             continue
@@ -755,7 +800,7 @@ def pass_belnap_4vl(sheet: Sheet) -> None:
         w_pos: dict[str, str] | None = None
         w_neg: dict[str, str] | None = None
         any_gamma_sat = False
-        undecidable = False
+        untestable = False
 
         for combo in combos:
             env: dict[str, Fraction | bool] = {v: val for v, val in zip(var_names, combo)}
@@ -773,11 +818,11 @@ def pass_belnap_4vl(sheet: Sheet) -> None:
                 any_gamma_sat = True
                 val = eval_mathjson_exact(cell.math_json, env)
             except UndecidableTermError:
-                undecidable = True
+                untestable = True
                 break
 
             if not isinstance(val, bool):
-                undecidable = True
+                untestable = True
                 break
 
             witness = {k: _fmt_frac(env[k]) for k in var_names}
@@ -792,27 +837,90 @@ def pass_belnap_4vl(sheet: Sheet) -> None:
         cell.w_pos = w_pos
         cell.w_neg = w_neg
 
-        if undecidable:
-            cell.val4 = "N"
+        if untestable:
+            cell.status = "undecided"
         elif hyp_exprs and not any_gamma_sat:
-            # Enclosing hypotheses Γ are mutually contradictory (`⊥` inside `¬I` subproof!) -> Belnap `B`
-            cell.val4 = "B"
+            cell.status = "undecidable"
         elif w_neg is not None and w_pos is None:
-            # Universally false across every tested assignment satisfying Γ -> `F` (`Refuted`)
-            cell.val4 = "F"
+            cell.status = "refuted"
         elif w_neg is not None and w_pos is not None:
-            # Both true and false witnesses exist under Γ -> `B` (`Overdetermined` / independent of Γ)
-            cell.val4 = "B"
+            cell.status = "undecidable"
         else:
-            # Zero countermodels found, awaiting Lean 4 kernel proof -> `N` (`Underdetermined`)
-            cell.val4 = "N"
+            cell.status = "undecided"
 
 
-# --- Pass 4: Explanaria (`Domain -> Transformation -> Output`) Projection ---
+def extract_active_rules(sheet: Sheet) -> list[dict[str, Any]]:
+    """Return applicable Theory rewrite/introduction lemmas plus rules generalized from closed subproofs."""
+    rules: list[dict[str, Any]] = []
+    has_int = any(c.role == "domain" and c.domain and c.domain.sort != "Booleans" for c in sheet.cells)
+    if has_int:
+        for r in THEORY_RULES:
+            # Avoid offering the exact goal theorem itself as a 1-step trivial lemma
+            if sheet.theorem_name == "sequent_am_gm" and r["id"] == "rule_am_gm":
+                continue
+            if sheet.theorem_name == "sequent_diff_squares" and r["id"] == "rule_diff_sq":
+                continue
+            rules.append(dict(r))
+
+    # Generalize any closed subordinate block `[h : A] ... B` into an active `A -> B` rule
+    i = 0
+    n = len(sheet.cells)
+    while i < n:
+        c = sheet.cells[i]
+        if c.depth >= 1 and c.role in ("hypothesis", "domain"):
+            d = c.depth
+            j = i
+            hyps: list[Cell] = []
+            flagged: list[str] = []
+            last_body: Cell | None = None
+            while j < n and sheet.cells[j].depth >= d:
+                cj = sheet.cells[j]
+                if cj.depth == d:
+                    if cj.role == "domain" and cj.domain:
+                        flagged.append(cj.domain.var)
+                    elif cj.role == "hypothesis" and last_body is None:
+                        hyps.append(cj)
+                    elif cj.role in ("claim", "calc", "goal") and cj.rule != "?":
+                        last_body = cj
+                j += 1
+            is_closed = j < n and sheet.cells[j].depth < d
+            if is_closed and last_body is not None:
+                core, _ = unwrap_mathjson(last_body.math_json)
+                if not hyps and isinstance(core, list) and len(core) == 3 and core[0] == "Equal":
+                    rules.append(
+                        {
+                            "id": f"subrule_{c.id}_{last_body.id}",
+                            "label": last_body.formula,
+                            "wildcards": flagged,
+                            "from_math_json": core[1],
+                            "to_math_json": core[2],
+                            "formula": last_body.formula,
+                            "lean_lemma": last_body.label or "",
+                            "from_subproof": True,
+                        }
+                    )
+                elif len(hyps) == 1:
+                    imp_f = f"({hyps[0].formula}) → ({last_body.formula})"
+                    rules.append(
+                        {
+                            "id": f"subrule_{c.id}_{last_body.id}",
+                            "label": imp_f,
+                            "wildcards": flagged,
+                            "from_math_json": hyps[0].math_json,
+                            "to_math_json": last_body.math_json,
+                            "formula": imp_f,
+                            "lean_lemma": "",
+                            "from_subproof": True,
+                        }
+                    )
+            i = max(i + 1, j)
+        else:
+            i += 1
+    return rules
 
 
 def extract_plot_specs(sheet: Sheet) -> dict[str, Any]:
-    """Project Explanaria `Domain` sliders + `MathJSON` curve expressions for 60fps Dart rendering."""
+    """Project scoped domains and quantitative formulas for domain plotting."""
     domains = [
         c.domain.to_dict() for c in sheet.cells if c.role == "domain" and c.domain and c.domain.sort != "Booleans"
     ]
@@ -876,25 +984,22 @@ def extract_plot_specs(sheet: Sheet) -> dict[str, Any]:
     }
 
 
-def summarize_val4(sheet: Sheet) -> dict[str, int]:
-    counts = {"T": 0, "F": 0, "B": 0, "N": 0}
+def summarize_status(sheet: Sheet) -> dict[str, int]:
+    counts = {"proved": 0, "refuted": 0, "undecided": 0, "undecidable": 0}
     for c in sheet.cells:
         if c.role in ("claim", "calc", "goal"):
-            counts[c.val4] = counts.get(c.val4, 0) + 1
+            counts[c.status] = counts.get(c.status, 0) + 1
     return counts
 
 
 def run_all_sheet_passes(sheet: Sheet) -> None:
-    """Execute decoupled `mold`-style passes over the flat `Sheet` array."""
+    """Run scope visibility and exact domain witness passes over the flat `Sheet` array."""
     pass_scope_visibility(sheet)
-    pass_belnap_4vl(sheet)
-
-
-# --- Nada Amin Reflective Tower: Level-2 Homoiconic `@ops` Reducer ---
+    pass_domain_witnesses(sheet)
 
 
 def parse_level2_op(raw_op: str | list[Any]) -> list[Any]:
-    """Parse either a JSON op array `["@invert", "l1"]` or Lisp S-expr `(@invert l1)` into canonical op."""
+    """Parse a JSON op array or S-expression into canonical op list."""
     if isinstance(raw_op, list):
         return raw_op
     s = (raw_op or "").strip()
@@ -933,14 +1038,15 @@ def parse_level2_op(raw_op: str | list[Any]) -> list[Any]:
 
 
 def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
-    """Pure state-machine transition `reduce(Sheet, Op) -> Sheet'` across all UI, REPL, MCTS & MCP actions."""
+    """Pure state-machine transition `reduce(Sheet, Op) -> Sheet'`."""
     op = parse_level2_op(raw_op)
     tag = str(op[0]).lower()
+    if not tag.startswith("@"):
+        tag = f"@{tag}"
     next_cells = [Cell.from_dict(c.to_dict()) for c in sheet.cells]
-    # Preserve `T` only when untouched; re-run 4VL cleanly after structural mutation
     for c in next_cells:
         if c.role in ("claim", "calc", "goal"):
-            c.val4 = "N"
+            c.status = "undecided"
         c.reflection_note = ""
 
     next_sheet = Sheet(
@@ -953,7 +1059,17 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
         reflection_log="",
     )
 
-    if tag == "@add":
+    if tag == "@sheet" and len(op) >= 2 and isinstance(op[1], list):
+        # Atomic declarative-drag / structural transition replacement of cells
+        locked_headers = [
+            c for c in next_sheet.cells if c.depth == 0 and c.role in ("domain", "hypothesis")
+        ]
+        incoming = [Cell.from_dict(item) for item in op[1] if isinstance(item, dict)]
+        incoming_ids = {c.id for c in incoming}
+        preserved = [h for h in locked_headers if h.id not in incoming_ids]
+        next_sheet.cells = preserved + incoming
+
+    elif tag == "@add":
         # `["@add", {"depth": 0, "role": "claim", "label": "h1", "formula": "...", "rule": "Have", "tactic": "omega"}]`
         payload = op[1] if len(op) > 1 and isinstance(op[1], dict) else {}
         if not payload and len(op) >= 3:
@@ -1075,33 +1191,32 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
                 c.plotted = bool(op[2]) if len(op) > 2 else (not c.plotted)
                 break
 
-    elif tag == "@invert" and len(op) >= 2:
-        # First run 4VL on current state so we reflect accurately on `F` vs `B`!
+    elif tag in ("@negate", "@invert") and len(op) >= 2:
         run_all_sheet_passes(next_sheet)
         target_id = str(op[1])
         for c in next_sheet.cells:
             if c.id != target_id:
                 continue
-            if c.val4 == "B":
+            if c.status == "undecidable":
                 msg = (
-                    f"Cannot invert Overdetermined (B) row {c.label or c.id}: "
-                    f"holds at {c.w_pos} and fails at {c.w_neg}. "
+                    f"Cannot negate Undecidable row {c.label or c.id}: "
+                    f"holds at {c.w_pos} and fails at {c.w_neg} under current assumptions Γ. "
                     "Negating it would still fail at the positive witness; strengthen an enclosing hypothesis instead."
                 )
                 c.reflection_note = msg
                 next_sheet.reflection_log = msg
                 return next_sheet
-            if c.val4 == "F":
+            if c.status == "refuted":
                 inv_mj = negate_mathjson(c.math_json)
                 inv_formula = mathjson_to_lean(inv_mj)
-                witness_note = f"Refuted at {c.w_neg}; inverted to constructive negation."
+                witness_note = f"Refuted at {c.w_neg}; negated constructively."
                 c.formula = inv_formula
                 c.tactic = "omega"
                 c.reflection_note = witness_note
                 next_sheet.reflection_log = witness_note
                 c.refresh_projections()
                 break
-            msg = f"Row {c.label or c.id} is {VAL4_LABELS.get(c.val4, c.val4)}; @invert applies only to Refuted (F) claims."
+            msg = f"Row {c.label or c.id} is {STATUS_LABELS.get(c.status, c.status)}; negation applies only to Refuted claims."
             c.reflection_note = msg
             next_sheet.reflection_log = msg
             return next_sheet
@@ -1125,7 +1240,7 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
         return rebuilt
 
     else:
-        raise ValueError(f"Unsupported Level-2 reflective op: {op!r}")
+        raise ValueError(f"Unsupported sheet operation: {op!r}")
 
     run_all_sheet_passes(next_sheet)
     return next_sheet
@@ -1134,13 +1249,16 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
 def mark_sheet_kernel_verified(
     sheet: Sheet, *, error_fitch_ids: set[str] | None = None, full_verified: bool = False
 ) -> None:
-    """Upgrade `Underdetermined (N)` cells to `Proved (T)` after zero-trust Lean 4 verification."""
+    """Update cell inhabitation status from Lean 4 verification results."""
     errs = error_fitch_ids or set()
     if full_verified:
         for c in sheet.cells:
             if c.role in ("claim", "calc", "goal") and c.id not in errs and not c.scope_error:
-                c.val4 = "T"
+                c.status = "proved"
     else:
         for c in sheet.cells:
-            if c.id in errs and c.val4 == "T":
-                c.val4 = "N"
+            if c.id not in errs and not c.scope_error and c.role in ("claim", "calc") and c.rule != "?":
+                if c.status == "undecided":
+                    c.status = "proved"
+            elif c.id in errs and c.status == "proved":
+                c.status = "undecided"

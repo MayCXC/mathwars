@@ -12,8 +12,6 @@ __pycache__/
 *.db-shm
 lean_env/.lake/
 lean_env/BeamProbe_*.lean
-frontend/.dart_tool/
-frontend/build/
-frontend/.flutter-plugins*
-frontend/.packages
+frontend/node_modules/
+frontend/dist/
 .DS_Store

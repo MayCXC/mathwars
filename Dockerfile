@@ -1,19 +1,12 @@
-# Reproducible multi-stage OCI Containerfile/Dockerfile for MathWars
-# References:
-#   1. Google Cloud official Flutter on Cloud Run guide (`ghcr.io/cirruslabs/flutter`):
-#      https://cloud.google.com/blog/topics/developers-practitioners/flutter-on-cloud-run-full-stack-dart-architecture
-#   2. Official leanprover/elan Lean 4 v4.37.1 (with bundled `lean-beam`) + precompiled MathWarsLib `.olean`
-#   3. Official Python 3.12 + FastAPI + google-genai>=3.2 + SymPy + Firestore + stateless MCP on Cloud Run
-
-# --- Stage 1: Flutter Web (--wasm) build ---
-FROM ghcr.io/cirruslabs/flutter:3.41.6 AS flutter_builder
+# Stage 1: TypeScript / React + Dragology + KaTeX static bundle
+FROM node:22-slim AS web_builder
 WORKDIR /app/frontend
-COPY frontend/pubspec.yaml frontend/pubspec.lock* ./
-RUN flutter pub get
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm install --no-audit --no-fund
 COPY frontend/ ./
-RUN flutter build web --wasm --release
+RUN npm run build
 
-# --- Stage 2: Precompile Lean 4 v4.37.1 + MathWarsLib (.olean layer) ---
+# Stage 2: Precompile Lean 4 v4.37.1 + MathWarsLib (.olean layer)
 FROM debian:bookworm-slim AS lean_builder
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -27,7 +20,7 @@ WORKDIR /app/lean_env
 COPY lean_env/ ./
 RUN lake build MathWarsLib
 
-# --- Stage 3: Final Cloud Run runtime ---
+# Stage 3: Cloud Run runtime
 FROM python:3.12-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -44,10 +37,10 @@ COPY pyproject.toml ./
 COPY backend/ ./backend/
 RUN pip install --no-cache-dir -e .
 
-COPY --from=flutter_builder /app/frontend/build/web /app/frontend/build/web
+COPY --from=web_builder /app/frontend/dist /app/frontend/dist
 
 ENV MATHWARS_LEAN_ENV=/app/lean_env
-ENV MATHWARS_FRONTEND_DIST=/app/frontend/build/web
+ENV MATHWARS_FRONTEND_DIST=/app/frontend/dist
 ENV MATHWARS_USE_BWRAP=true
 ENV PORT=8080
 

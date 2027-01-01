@@ -1,78 +1,73 @@
 # MathWars
 
-Homoiconic Fitch-spreadsheet, Explanaria domain grapher, and Lean 4 formal verification arena powered by the Gemini API.
+Interactive Fitch natural-deduction & algebra workbench backed by Lean 4 (`v4.37.1` + `lean-beam`) and the Gemini API.
 
 ## System Construction
 
-### 1. Single Backend AST (`MathJSON` + `lean-beam` `ProofState`)
-All mathematical parsing lives in a single recursive-descent engine (`backend/mathwars/mathjson.py`, `backend/mathwars/sheet.py`). Every expression projects into normative [MathJSON](https://cortexjs.io/math-json/) S-expressions (`["LessEqual", ["Multiply", 2, "a", "x"], ["Add", ["Power", "x", 2], ["Power", "a", 2]]]`, with `{"num": "..."}` arbitrary-precision integers and `["Rational", p, q]` exact rationals), while proof obligations conform to `lean-beam`'s `Beam.LSP.Lib.ProofState` (`{"goals": [{"userName", "goalPrefix", "target", "target_math_json", "hyps": [...]}]}`).
+### 1. Normative `MathJSON` AST & `lean-beam` Proof Obligations
+Mathematical expressions parse via a recursive-descent parser (`backend/mathwars/mathjson.py`) into normative [MathJSON](https://cortexjs.io/math-json/) S-expressions (`["LessEqual", ["Multiply", 2, "a", "b"], ["Add", ["Multiply", "a", "a"], ["Multiply", "b", "b"]]]`, with `{"num": "..."}` arbitrary-precision integers and `["Rational", p, q]` exact rationals). Open proof obligations project into `lean-beam`'s `Beam.LSP.Lib.ProofState` (`{"goals": [{"userName", "goalPrefix", "target", "target_math_json", "hyps": [...]}]}`).
 
-### 2. Flat `Sheet` Reducer, Belnap $\mathbf{A4}$ Four-Valued Logic, and Reflective `@ops`
-Every derivation state is a flat `Cell` array (`domain` | `hypothesis` | `let` | `claim` | `calc` | `goal`) processed by four decoupled passes on every `reduce_sheet(Sheet, Op)` step:
+### 2. Fitch Subordinate Proofs, Curry–Howard Typed Holes, and Self-Applicable Rules
+Derivations are represented as a flat depth-tagged `Cell` array (`domain` | `hypothesis` | `let` | `claim` | `calc` | `goal`) in `backend/mathwars/sheet.py`:
 
-1. **Homoiconic Bijection:** Canonical Fitch 1952 subordinate-bar text (`1 | | h1 : 2*a*b <= a*a + b*b [Have]`) $\leftrightarrow$ `Sheet` $\leftrightarrow$ indented Lean 4 tactic body with line-level source maps.
-2. **Subordinate-Bar Citation Visibility:** Verifies every cited reference in row $`j`$ belongs to an un-discharged enclosing vertical bar:
+1. **Subordinate-Bar Scope Visibility:** A prior row $`i < j`$ is in context $`\Gamma`$ at row $`j`$ iff its enclosing vertical Fitch bar remains open across $`[i, j]`$:
 ```math
 \min_{k \in [i,\, j]} \mathrm{depth}[k] \ge \mathrm{depth}[i]
 ```
-3. **Exact Rational Belnap/Dunn $\mathbf{A4}$ Sweep:** Evaluates active enclosing hypotheses $`\Gamma`$ and row $`\varphi`$ in exact `fractions.Fraction` arithmetic across flagged Explanaria `Domain` intervals:
-   - `T` (`Proved`): Verified by the Lean 4 kernel (`0 sorry`, standard axioms `propext`, `Classical.choice`, `Quot.sound` only).
-   - `F` (`Refuted`): Exact countermodel $`w_-`$ satisfies $`\Gamma(w_-) \land \neg\varphi(w_-)`$ with no satisfying witness $`w_+`$. Enables reflective `(@invert id)` negation.
-   - `B` (`Overdetermined`): Both $`w_+`$ ($`\Gamma \land \varphi`$) and $`w_-`$ ($`\Gamma \land \neg\varphi`$) exist (independence relative to $`\Gamma`$, blocking spurious negation traps), or $`\Gamma`$ is contradictory inside a `¬I` subordinate proof.
-   - `N` (`Underdetermined`): Unfalsified intermediate awaiting kernel proof.
-4. **Reflective Level-2 Tower:** UI buttons, the REPL command bar, online MCTS, and `/mcp` agents dispatch the same homoiconic S-expression operations (`@add`, `@edit`, `@delete`, `@indent`, `@subproof`, `@domain`, `@plot`, `@invert`, `@lean`, `@fitch`).
+2. **Constructive Inhabitation & Exact Rational Witness Sweep:** Every open claim or goal hole is evaluated across active enclosing domains in exact `fractions.Fraction` arithmetic alongside Lean 4 verification:
+   - `proved`: Inhabited by a Lean 4 verified proof term (`0 sorry`, standard axioms `propext`, `Classical.choice`, `Quot.sound` only).
+   - `refuted`: Exact countermodel $`w_-`$ satisfies $`\Gamma(w_-) \land \neg\varphi(w_-)`$ with no satisfying witness $`w_+`$, enabling constructive negation (`@negate`).
+   - `undecided`: Open typed hole (`? : A`) awaiting derivation.
+   - `undecidable`: Both $`w_+`$ ($`\Gamma \land \varphi`$) and $`w_-`$ ($`\Gamma \land \neg\varphi`$) exist under current assumptions $`\Gamma`$ (indicating a missing premise rather than a universally false statement).
+3. **Rule Generalization from Closed Subproofs:** Closed subordinate blocks generalize their flagged variables into pattern wildcards (`Pattern(from) -> Pattern(to)`), becoming directly draggable rewrite and inference lemmas alongside Theory lemmas.
 
-### 3. Content-Addressed Proof-DAG CRDT & Online PUCT MCTS
-Partial derivations form an immutable content-addressed join-semilattice CRDT in Cloud Firestore (and SQLite locally):
+### 3. Declarative Dragging Manuscript & Linked Domain Geometry (`frontend/`)
+The browser client (`React 19`, `TypeScript`, [`dragology`](https://declarative-dragging.github.io/), `KaTeX`, `STIX Two Text` / `STIX Two Math`) renders a borderless Tufte manuscript (`#fffff8` light / `#151515` dark):
+- **2D TeX Baseline SVG Box Layout:** Recursively measures `MathJSON` trees into `{ w, asc, desc, draw }` SVG groups (`<g id={nodeId} transform={translate(x, y)}>`) using `CanvasRenderingContext2D.measureText` font metrics for nested fractions, exponents, radicals, quantifiers, and unbroken monochrome Fitch vertical scope bars.
+- **Direct Manipulation (`d.dropTarget`, `d.closest`, `.withFloating()`):** Clicking a root goal connective (`→`, `¬`, `∧`) opens the corresponding subordinate Fitch bar or splits the goal; dragging visible hypotheses, algebraic terms, or lemmas onto matching subformulas performs Chaudhuri subformula linking, relational term transposition, and pattern rewriting.
+- **Adaptive 1D & 2D Quadtree Witness Plots (`d.vary`):** Single-variable domains plot via recursive collinearity/bisection sampling; two-variable inequalities subdivide the $`(a, b)`$-plane via an adaptive quadtree shading countermodel regions, with a directly draggable witness point updating live evaluations across the derivation.
+
+### 4. Content-Addressed Proof-DAG CvRDT & Automatic Completion
+Partial derivations form an immutable content-addressed join-semilattice CRDT (`CvRDT`) in Cloud Firestore (and SQLite locally):
 
 ```math
 \mathrm{state\_id} = \mathrm{SHA256}(\mathrm{sequent\_id},\; \mathrm{parent\_id},\; \mathrm{canonical\_op})
 ```
 
-Node sets and `children_ids` merge by set union; `(visits, value_sum)` merges by commutative addition (`Firestore.Increment`). Online PUCT MCTS expands candidate `@ops` via the **Gemini Interactions API** (`gemini-helium` / `gemini-4-neon`), pre-prunes `F` and `B` candidates in `<1ms` via the Belnap $\mathbf{A4}$ sweep before invoking Lean / `lean-beam`, and evaluates open proof states in 0 output tokens via the **Gemini Decisions API** (`gemini-decision-2`).
-
-### 4. Option A Native Flutter WASM Projector (`frontend/`)
-Flutter Web (`--wasm`) renders normative `MathJSON` trees directly into native widgets (`MathJsonView`) with semantic sub-expression hit-testing, 60fps local `MathJSON` slider evaluation on the Explanaria `CustomPainter` canvas, and reactive `StreamBuilder` synchronization over `cloud_firestore` `.snapshots()` — with zero client-side string parser and zero external math packages (`flutter`, `cupertino_icons`, `http`, `firebase_core`, `cloud_firestore`).
+Node sets and `children_ids` merge by set union; `(visits, value_sum)` merges by commutative addition. Every Proof-DAG transition verifies automatically against Lean 4 — the moment a transition discharges the final open hole (`0 sorry`), the canonical Solution is scored, embedded, recorded, and **Solutions** unlocks in place. Clicking `?` on an open hole runs PUCT branch search (`gemini-helium` / `gemini-4-neon` policy via Interactions API, `<1ms` witness pre-pruning, and zero-output-token `gemini-decision-2` value scoring via Decisions API).
 
 ### 5. Opaque RACE + RM3 + MMR `Clear` & `Clever` Ranking
-Post-solve **Solutions** rank without human/bot badges or agent bans:
+Post-solve **Solutions** rank along `Balanced`, `Clear`, and `Clever` without human/bot labels or agent blocks:
 - **Embeddings:** `gemini-embedding-2` (768-dim unit vectors with `task: clustering | query: ...` prefixes).
-- **RACE LSH-KDE Sketches:** Streaming SimHash count-estimator arrays with harmonic inverse-density damping:
+- **RACE LSH-KDE Sketches:** Streaming SimHash count-estimator arrays (`backend/mathwars/ranking.py`) with harmonic inverse-density damping:
 ```math
 w(d) = \frac{1}{1 + d}, \qquad \sum_{i=0}^{N-1} \frac{1}{1 + i} = H_N = \Theta(\ln N)
 ```
-- **RM3 + MMR:** Viewer-neighborhood interpolation paired with Maximal Marginal Relevance diversity reranking across `Clear` and `Clever` axes.
+- **RM3 + MMR:** Viewer-neighborhood profile interpolation paired with Maximal Marginal Relevance diversity reranking.
 
-### 6. Unified 3-Pillar MCP Server (`/mcp`) & Built-In Agentic Workbench (`Agent · MCP`)
-External coding agents (`npx add-mcp "<origin>/mcp"`) and the in-browser `Agent · MCP` console share one tool, prompt, resource, and persistent-memory surface:
-- **Tools (`@mcp.tool`):** `list_sequents`, `get_sequent`, `step_proof_dag`, `search_proof_mcts`, `explore_algebra`, `check_proof`, `submit_solution`, `get_solutions`, `vote_solution`, `save_memory`, `recall_memory`.
-- **Prompts (`@mcp.prompt`):** `fitch_guided_derivation`, `belnap_countermodel_audit`, `explanaria_algebra_probe`, `clear_vs_clever_critique`.
-- **Resources (`@mcp.resource`):** `mathwars://sequents`, `mathwars://sequents/{sequent_id}/dag`, `mathwars://solvers/{solver_id}/memories`, `mathwars://spec/homoiconic-ops`.
-- **Stateful Multi-Turn Tool Loop:** Chains `client.interactions.create` via `previous_interaction_id` over `FunctionCallStep` / `FunctionResultStep`, injecting durable per-solver memory notes (`solver_memories` with `MathJSON` formula ASTs) and updating the live Proof-DAG on screen whenever tool calls step or branch a derivation.
+### 6. Stateless MCP Server (`/mcp`)
+External agents connect over stateless Streamable HTTP (`<origin>/mcp`) to inspect Sequents, read Proof-DAG CRDT states, probe symbolic identities (`explore_algebra`), step or search derivations (`step_proof_dag`, `search_proof_mcts`, `check_proof`), and submit or rank Solutions (`submit_solution`, `get_solutions`, `vote_solution`, `save_memory`, `recall_memory`).
 
 ## Verification & Build
 
 ```bash
 # Backend lint & test suite
-.venv/bin/ruff check --select E,F,I backend tests
+.venv/bin/ruff check --select E4,E7,E9,F,I backend tests
 .venv/bin/pytest -v
 
-# Run local server
-GEMINI_API_KEY=... .venv/bin/uvicorn --factory mathwars.app:create_app --reload --port 8080
-
-# Flutter Web (--wasm) analyzer, widget tests, and release bundle
+# Frontend TypeScript check & production bundle
 cd frontend
-flutter analyze
-flutter test
-flutter build web --wasm --release
+npm run build
+
+# Run local server (serves API, /mcp, and frontend/dist)
+GEMINI_API_KEY=... .venv/bin/uvicorn --factory mathwars.app:create_app --reload --port 8080
 ```
 
 ## Container & Google Cloud Deployment
 
 ```bash
-# Reproducible multi-stage OCI build (Debian + official Flutter 3.41.6 + Lean 4 v4.37.1 + Python 3.12)
 container build -t mathwars:local .
 container run --rm -p 8080:8080 -e GEMINI_API_KEY=... mathwars:local
 ```
 
-Google Cloud Build (`cloudbuild.yaml`) builds and deploys the container image to Cloud Run wired to Cloud Firestore (Native mode) and Secret Manager.
+Google Cloud Build (`cloudbuild.yaml`) builds and deploys the multi-stage container image to Cloud Run wired to Cloud Firestore (Native mode) and Secret Manager.

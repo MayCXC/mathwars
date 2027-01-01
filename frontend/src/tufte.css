@@ -1,0 +1,324 @@
+/* Borderless mathematical manuscript layout & palette adapted from Edward Tufte's tufte.css
+   (https://github.com/edwardtufte/tufte-css) paired with STIX Two Text / STIX Two Math.
+   Zero decorative borders: only Fitch derivation scope bars and plot axes carry ink strokes. */
+
+:root {
+  --paper: #fffff8;
+  --paper-subtle: rgba(17, 17, 17, 0.032);
+  --paper-active: rgba(17, 17, 17, 0.062);
+  --ink: #111111;
+  --ink-muted: #5a5953;
+  --ink-faint: #8a8880;
+  --ink-proved: #1b5e43;
+  --ink-refuted: #99261f;
+  --ink-hole: #7c5816;
+  --link-wash: rgba(29, 78, 216, 0.11);
+  --link-ink: #1e40af;
+  --violated-wash: rgba(153, 38, 31, 0.13);
+  --satisfied-wash: rgba(27, 94, 67, 0.075);
+  --font-serif: "STIX Two Text", "KaTeX_Main", Palatino, "Palatino Linotype", Georgia, serif;
+  --font-math: "STIX Two Math", "KaTeX_Math", "KaTeX_Main", "STIX Two Text", Georgia, serif;
+}
+
+[data-theme="dark"] {
+  --paper: #151515;
+  --paper-subtle: rgba(221, 221, 221, 0.042);
+  --paper-active: rgba(221, 221, 221, 0.085);
+  --ink: #dddddd;
+  --ink-muted: #9a9890;
+  --ink-faint: #6c6a63;
+  --ink-proved: #6ee7b7;
+  --ink-refuted: #f88b84;
+  --ink-hole: #fcd34d;
+  --link-wash: rgba(96, 165, 250, 0.18);
+  --link-ink: #93c5fd;
+  --violated-wash: rgba(248, 113, 113, 0.18);
+  --satisfied-wash: rgba(110, 231, 183, 0.08);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: 16px;
+  background-color: var(--paper);
+  color: var(--ink);
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-serif);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea {
+  font-family: var(--font-serif);
+  color: var(--ink);
+  background: transparent;
+  border: none;
+  outline: none;
+}
+
+.manuscript-shell {
+  display: grid;
+  grid-template-columns: 216px minmax(540px, 1fr) 340px;
+  gap: 3.2rem;
+  max-width: 1460px;
+  margin: 0 auto;
+  padding: 2.4rem 2.5rem 5rem;
+  align-items: start;
+}
+
+@media (max-width: 1120px) {
+  .manuscript-shell {
+    grid-template-columns: 190px 1fr;
+    gap: 2rem;
+  }
+  .margin-column {
+    grid-column: 2;
+  }
+}
+
+@media (max-width: 780px) {
+  .manuscript-shell {
+    grid-template-columns: 1fr;
+    padding: 1.5rem 1.25rem 4rem;
+  }
+  .margin-column {
+    grid-column: 1;
+  }
+}
+
+/* Left quiet table-of-contents index */
+.toc-column {
+  position: sticky;
+  top: 2rem;
+  padding-top: 0.25rem;
+}
+
+.brand-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 1.75rem;
+}
+
+.brand-title {
+  font-size: 1.35rem;
+  font-weight: 400;
+  font-style: italic;
+  letter-spacing: 0.01em;
+  margin: 0;
+}
+
+.theme-link {
+  cursor: pointer;
+  font-size: 0.92rem;
+  color: var(--ink-muted);
+  padding: 0.15rem 0.35rem;
+}
+
+.theme-link:hover {
+  color: var(--ink);
+}
+
+.theory-heading {
+  font-variant: small-caps;
+  letter-spacing: 0.06em;
+  font-size: 0.86rem;
+  color: var(--ink-muted);
+  margin: 1.35rem 0 0.35rem;
+}
+
+.sequent-link {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  width: 100%;
+  text-align: left;
+  padding: 0.26rem 0.45rem;
+  margin-left: -0.45rem;
+  font-size: 0.96rem;
+  line-height: 1.382;
+  color: var(--ink-muted);
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.sequent-link:hover {
+  color: var(--ink);
+  background: var(--paper-subtle);
+}
+
+.sequent-link.active {
+  color: var(--ink);
+  font-weight: 600;
+  background: var(--paper-active);
+}
+
+.sequent-qedsym {
+  font-size: 0.78rem;
+  width: 0.85rem;
+  flex-shrink: 0;
+  color: var(--ink-proved);
+}
+
+.quiet-action {
+  cursor: pointer;
+  font-size: 0.9rem;
+  font-style: italic;
+  color: var(--ink-muted);
+  padding: 0.2rem 0.4rem;
+  border-radius: 3px;
+}
+
+.quiet-action:hover {
+  color: var(--ink);
+  background: var(--paper-subtle);
+}
+
+.quiet-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Center derivation manuscript */
+.derivation-column {
+  min-width: 0;
+}
+
+.sequent-header h1 {
+  font-weight: 400;
+  font-style: italic;
+  font-size: 2.05rem;
+  line-height: 1.15;
+  margin: 0 0 0.6rem;
+}
+
+.sequent-statement {
+  font-size: 1.08rem;
+  color: var(--ink);
+  margin: 0 0 1.2rem;
+  max-width: 42rem;
+}
+
+.sequent-judgment-line {
+  font-family: var(--font-math);
+  font-size: 1.12rem;
+  color: var(--ink-muted);
+  margin-bottom: 1.4rem;
+}
+
+.inline-editor-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  margin: 0.5rem 0 1.1rem;
+  padding: 0.45rem 0.65rem;
+  background: var(--paper-subtle);
+  border-radius: 3px;
+}
+
+.inline-editor-input {
+  flex: 1;
+  font-family: var(--font-math);
+  font-size: 1.05rem;
+  padding: 0.2rem 0;
+}
+
+.inline-editor-input::placeholder {
+  color: var(--ink-faint);
+  font-style: italic;
+}
+
+/* Right Tufte marginnote & domain figure column */
+.margin-column {
+  position: sticky;
+  top: 2.2rem;
+  font-size: 0.94rem;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.margin-section {
+  margin-bottom: 1.9rem;
+}
+
+.margin-label {
+  font-variant: small-caps;
+  letter-spacing: 0.05em;
+  font-size: 0.84rem;
+  color: var(--ink-faint);
+  margin-bottom: 0.4rem;
+}
+
+.witness-readout {
+  font-family: var(--font-math);
+  font-size: 0.98rem;
+  color: var(--ink);
+  margin-top: 0.45rem;
+}
+
+.solutions-section {
+  margin-top: 3rem;
+  padding-top: 1.5rem;
+}
+
+.solutions-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 1rem;
+}
+
+.solutions-header h2 {
+  font-weight: 400;
+  font-style: italic;
+  font-size: 1.45rem;
+  margin: 0;
+}
+
+.axis-switcher {
+  display: flex;
+  gap: 0.85rem;
+}
+
+.solution-entry {
+  padding: 0.95rem 1.1rem;
+  margin-bottom: 1rem;
+  background: var(--paper-subtle);
+  border-radius: 3px;
+}
+
+.solution-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.88rem;
+  color: var(--ink-muted);
+  margin-bottom: 0.45rem;
+}
+
+.solution-pre {
+  font-family: var(--font-math);
+  font-size: 0.95rem;
+  margin: 0.35rem 0;
+  white-space: pre-wrap;
+  color: var(--ink);
+}
+
+/* Override Dragology SVG overflow so floating dragged subformulas glide freely */
+.fitch-stage-wrap svg,
+.domain-stage-wrap svg {
+  overflow: visible;
+  display: block;
+}

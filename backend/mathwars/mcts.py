@@ -1,14 +1,4 @@
-"""Online PUCT MCTS over the Content-Addressed Proof-DAG Join-Semilattice CRDT.
-
-Unifies:
-- Content-addressed `state_id = SHA256(sequent_id, parent_id, canonical_op)[:16]`
-- Belnap A4 4VL `<1ms` pre-filter: prunes `Refuted (F)` and `Overdetermined (B)` intermediate
-  `have` candidates before spending a Lean / `lean-beam` elaboration call
-- Policy expansion via Gemini Interactions API (`gemini-helium` / `gemini-4-neon`, or
-  deterministic structural tactics when `GEMINI_API_KEY` is unset)
-- Value evaluation via Gemini Decisions API (`gemini-decision-2`, 0 output tokens)
-- Monotone additive backpropagation (`visits += 1`, `value_sum += v`) up `parent_id`
-"""
+"""Online PUCT MCTS over the Content-Addressed Proof-DAG Join-Semilattice CRDT."""
 
 from __future__ import annotations
 
@@ -74,12 +64,16 @@ def select_best_leaf(nodes: dict[str, dict[str, Any]], root_id: str) -> dict[str
 
 
 def default_offline_candidate_ops(sheet: Sheet) -> list[tuple[list[Any], float]]:
-    """Deterministic structural & algebraic candidate Level-2 `@ops` when Gemini is offline."""
+    """Deterministic structural & algebraic candidate ops when Gemini is offline."""
     ops: list[tuple[list[Any], float]] = []
-    # Check if any cell is Refuted (F) -> try reflective `@invert`
     for c in sheet.cells:
-        if c.val4 == "F":
-            ops.append((["@invert", c.id], 0.85))
+        if c.status == "refuted":
+            ops.append((["@negate", c.id], 0.85))
+    open_goal = next((c for c in reversed(sheet.cells) if c.role == "goal" and c.rule == "?"), None)
+    if open_goal is not None:
+        for rule_name, tac, prio in (("Omega", "omega", 0.65), ("Decide", "decide", 0.45), ("Assumption", "assumption", 0.40)):
+            ops.append((["@edit", open_goal.id, {"rule": rule_name, "tactic": tac}], prio))
+        return ops[:4]
     ops.extend(
         [
             (
@@ -126,7 +120,7 @@ def run_mcts_search(
     """Execute `rollouts` online PUCT MCTS iterations persisted into the Proof-DAG CRDT."""
     sequent_id = sequent["id"]
     explored_new: list[str] = []
-    pruned_by_4vl: list[dict[str, Any]] = []
+    pruned_by_witness: list[dict[str, Any]] = []
     winning_state_id: str | None = None
 
     for _ in range(max(1, min(6, int(rollouts)))):
@@ -144,14 +138,13 @@ def run_mcts_search(
         sheet = Sheet.from_dict(leaf["sheet"])
         compiled_cur = sheet_to_lean(sheet)
 
-        # Policy proposals: Gemini Interactions API if configured, else offline structural candidates
         candidates: list[tuple[list[Any], float]] = []
         if gemini is not None and gemini.configured:
             try:
                 proposals = gemini.propose_mcts_ops(
                     theorem_signature=sequent["theorem_signature"],
                     current_lean_body=compiled_cur.tactic_body,
-                    homoiconic_fitch=sheet.to_dict()["homoiconic_fitch"],
+                    homoiconic_fitch=sheet.to_dict()["fitch_text"],
                     k=3,
                 )
                 for p in proposals:
@@ -173,14 +166,17 @@ def run_mcts_search(
             except Exception:
                 continue
 
-            # Belnap A4 <1ms pre-filter: prune newly added claims that evaluate to `F` or `B`!
-            val4_counts = child_sheet.to_dict()["val4_summary"]
-            if op[0] == "@add" and (val4_counts.get("F", 0) > 0 or val4_counts.get("B", 0) > 0):
-                bad_cell = next((c for c in reversed(child_sheet.cells) if c.val4 in ("F", "B")), None)
-                pruned_by_4vl.append(
+            status_counts = child_sheet.to_dict()["status_summary"]
+            if op[0] == "@add" and (
+                status_counts.get("refuted", 0) > 0 or status_counts.get("undecidable", 0) > 0
+            ):
+                bad_cell = next(
+                    (c for c in reversed(child_sheet.cells) if c.status in ("refuted", "undecidable")), None
+                )
+                pruned_by_witness.append(
                     {
                         "op": op,
-                        "val4": bad_cell.val4 if bad_cell else "F",
+                        "status": bad_cell.status if bad_cell else "refuted",
                         "w_pos": bad_cell.w_pos if bad_cell else None,
                         "w_neg": bad_cell.w_neg if bad_cell else None,
                     }
@@ -201,8 +197,11 @@ def run_mcts_search(
             if ver.verified:
                 val = 1.0
             elif not ver.kernel_available:
-                # Offline local test environment without elan installed: score via Decision 2 / 4VL heuristic
-                val = 0.6 if val4_counts.get("F", 0) == 0 and val4_counts.get("B", 0) == 0 else 0.1
+                val = (
+                    0.6
+                    if status_counts.get("refuted", 0) == 0 and status_counts.get("undecidable", 0) == 0
+                    else 0.1
+                )
             elif any(d.severity == "error" and "unsolved goals" not in d.message for d in ver.diagnostics):
                 val = 0.15
             elif gemini is not None and gemini.configured:
@@ -244,7 +243,7 @@ def run_mcts_search(
         "sequent_id": sequent_id,
         "root_state_id": root_state_id,
         "explored_state_ids": explored_new,
-        "pruned_by_4vl": pruned_by_4vl,
+        "pruned_by_witness": pruned_by_witness,
         "winning_state_id": winning_state_id,
         "total_dag_nodes": len(updated_nodes),
         "nodes": updated_nodes,

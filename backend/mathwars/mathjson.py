@@ -5,7 +5,7 @@ producing standard MathJSON S-expressions (`["LessEqual", ["Multiply", 2, "a", "
 alongside:
 - SymPy -> MathJSON conversion (`sympy_to_mathjson`)
 - MathJSON -> LaTeX / Lean 4 / canonical Fitch formula projections
-- Exact arbitrary-precision `fractions.Fraction` + Boolean evaluator for Belnap A4 4VL
+- Exact arbitrary-precision `fractions.Fraction` + Boolean evaluator for domain witness checking
 - `lean-beam` (`Beam/LSP/Lib/Goal.lean`) `ProofState` / `Goal` / `GoalHyp` JSON projection
 """
 
@@ -881,7 +881,7 @@ def negate_mathjson(node: MathJson) -> MathJson:
     return ["Not", node]
 
 
-# --- Exact Rational + Boolean Evaluator for Belnap A4 4VL Sweep ---
+# --- Exact Rational + Boolean Evaluator ---
 
 
 class UndecidableTermError(Exception):

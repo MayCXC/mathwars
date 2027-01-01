@@ -35,24 +35,23 @@ from .sheet import (
 )
 from .store import MathWarsStore
 
-HOMOICONIC_OPS_SPEC = """MathWars Homoiconic Level-2 Operations & MathJSON Reference:
-- (@add claim "<formula>" <Rule> "<lean_tactic>") : Append a claim row to the Fitch Sheet
-- (@add let "<formula>" Let "rfl")                : Add a plottable Explanaria transformation row
+HOMOICONIC_OPS_SPEC = """MathWars Proof-DAG Operations & MathJSON Reference:
+- (@sheet [<cell_dicts>])                         : Commit an updated Fitch cell list to the Proof-DAG
+- (@add claim "<formula>" <Rule> "<lean_tactic>") : Append a claim row to the Fitch derivation
+- (@add let "<formula>" Let "rfl")                : Add a defined term row
 - (@subproof "<hypothesis_prop>" <depth>)         : Open a Fitch 1952 subordinate proof bar `|`
 - (@indent <cell_id> <+1|-1>)                     : Move row deeper or shallower across vertical bars
-- (@domain <var> <lo> <hi> <num_items>)           : Update flagged Explanaria Domain interval
-- (@plot <cell_id> <true|false>)                  : Project row onto the 60fps Explanaria canvas
-- (@invert <cell_id>)                             : Negate a Belnap Refuted (F) row (refuses on Overdetermined B)
+- (@domain <var> <lo> <hi> <num_items>)           : Update flagged variable domain interval
+- (@negate <cell_id>)                             : Negate a Refuted row (refuses on Undecidable rows)
 - (@lean "<tactic_script>")                       : Replace derivation with a Lean 4 tactic script
-- (@fitch "<homoiconic_fitch_lines>")             : Parse canonical Fitch text into the Proof-DAG
+- (@fitch "<fitch_lines>")                        : Parse canonical Fitch text into the Proof-DAG
 """
 
-# Gemini Interactions API function declarations shared with the built-in Agent · MCP console
 AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "explore_algebra",
-        "description": "Evaluate an algebraic expression, identity, or inequality in SymPy + Belnap 4VL to inspect symbolic forms and exact countermodel witnesses.",
+        "description": "Evaluate an algebraic expression, identity, or inequality in SymPy to inspect symbolic forms and exact rational countermodel witnesses.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -99,7 +98,7 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "search_proof_mcts",
-        "description": "Run online PUCT MCTS rollouts with <1ms Belnap 4VL pre-pruning from the active Proof-DAG node.",
+        "description": "Run online PUCT MCTS rollouts with exact witness pre-pruning from the active Proof-DAG node.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -149,14 +148,14 @@ MCP_PROMPTS_META: list[dict[str, str]] = [
         "description": "Decompose the active Sequent into Fitch 1952 hypotheses, subordinate bars, and intermediate lemmas.",
     },
     {
-        "name": "belnap_countermodel_audit",
-        "title": "Belnap 4VL Countermodel Audit",
-        "description": "Audit Refuted (F) and Overdetermined (B) rows using exact rational witnesses and @invert.",
+        "name": "countermodel_witness_audit",
+        "title": "Countermodel & Scope Independence Audit",
+        "description": "Audit Refuted and Undecidable rows using exact rational witnesses.",
     },
     {
-        "name": "explanaria_algebra_probe",
-        "title": "Explanaria Domain & Algebra Probe",
-        "description": "Probe curves, symbolic differences, and roots in SymPy + Explanaria to synthesize a calc/have step.",
+        "name": "algebra_identity_probe",
+        "title": "Domain & Algebra Identity Probe",
+        "description": "Probe symbolic differences, factorings, and roots in SymPy to synthesize a calc/have step.",
     },
     {
         "name": "clear_vs_clever_critique",
@@ -174,7 +173,7 @@ MCP_RESOURCES_META: list[dict[str, str]] = [
     {
         "uri": "mathwars://sequents/{sequent_id}/dag",
         "name": "Sequent Proof-DAG CRDT",
-        "description": "Content-addressed Proof-DAG states, Belnap 4VL cell evaluations, and MCTS Q-values.",
+        "description": "Content-addressed Proof-DAG states, Curry-Howard cell statuses, and MCTS Q-values.",
     },
     {
         "uri": "mathwars://solvers/{solver_id}/memories",
@@ -233,8 +232,8 @@ def render_mcp_prompt(
     if node is None:
         node = store.ensure_root_proof_node(seq)
     sheet = node["sheet"]
-    fitch_txt = sheet.get("homoiconic_fitch", "")
-    val4_sum = sheet.get("val4_summary", {})
+    fitch_txt = sheet.get("fitch_text", "")
+    status_sum = sheet.get("status_summary", {})
     lean_body = node.get("lean_body", "")
 
     if prompt_name == "fitch_guided_derivation":
@@ -245,16 +244,16 @@ def render_mcp_prompt(
             "Identify the next subordinate proof hypothesis or intermediate `have` claim, "
             "verify it with `check_proof` or `step_proof_dag`, and keep `0 sorry`."
         )
-    if prompt_name == "belnap_countermodel_audit":
+    if prompt_name == "countermodel_witness_audit":
         return (
-            f"Audit Sequent `{seq['title']}` (`{seq['theorem_signature']}`) under Belnap A4 four-valued logic "
-            f"(current summary: {val4_sum}).\n"
+            f"Audit Sequent `{seq['title']}` (`{seq['theorem_signature']}`) for countermodel witnesses "
+            f"(current summary: {status_sum}).\n"
             f"Sheet:\n```\n{fitch_txt}\n```\n"
-            "Use `explore_algebra` to test candidate inequalities for Refuted (F) vs Overdetermined (B) "
-            "witnesses, explain whether `@invert` or strengthening an enclosing hypothesis applies, "
+            "Use `explore_algebra` to test candidate inequalities for Refuted vs Undecidable "
+            "witnesses, explain whether `@negate` or strengthening an enclosing hypothesis applies, "
             "and save reusable countermodels via `save_memory`."
         )
-    if prompt_name == "explanaria_algebra_probe":
+    if prompt_name == "algebra_identity_probe":
         target_expr = (
             expression or seq.get("repl_expression") or seq["goal_formula"]
             if "goal_formula" in seq
@@ -357,7 +356,7 @@ def execute_agent_tool(
         compact = {
             "expression": res["expression"],
             "math_json": res["math_json"],
-            "val4": res["val4"],
+            "status": res["status"],
             "w_pos": res["w_pos"],
             "w_neg": res["w_neg"],
             "pods": [{"title": p["title"], "text": p["text"], "math_json": p["math_json"]} for p in res["pods"]],
@@ -381,7 +380,7 @@ def execute_agent_tool(
         return {
             "state_id": node["state_id"],
             "lean_body": node["lean_body"],
-            "val4_summary": node["sheet"]["val4_summary"],
+            "status_summary": node["sheet"]["status_summary"],
             "reflection_log": node["sheet"].get("reflection_log", ""),
             "verification": node.get("verification"),
         }, node["state_id"]
@@ -493,7 +492,7 @@ def build_mcp_server(
         root_state_id: str = "",
         rollouts: int = 2,
     ) -> str:
-        """Run online PUCT MCTS with Belnap 4VL `<1ms` pre-pruning over the Proof-DAG CRDT."""
+        """Run online PUCT MCTS with exact rational witness pre-pruning over the Proof-DAG CRDT."""
         seq = store.get_sequent(sequent_id)
         if seq is None:
             return json.dumps({"error": f"Unknown sequent_id: {sequent_id}"})
@@ -510,7 +509,7 @@ def build_mcp_server(
 
     @mcp.tool()
     def explore_algebra(expression: str) -> str:
-        """Evaluate an expression/inequality in the Explanaria + SymPy engine (MathJSON pods + exact Belnap 4VL countermodel probe)."""
+        """Evaluate an expression or inequality in SymPy (MathJSON pods + exact rational countermodel probe)."""
         try:
             res = evaluate_algebra_repl(expression)
             res["plot"] = {
@@ -674,24 +673,24 @@ def build_mcp_server(
         )
 
     @mcp.prompt(
-        name="belnap_countermodel_audit",
-        description="Audit Belnap A4 Refuted (F) and Overdetermined (B) claims for countermodels or missing premises.",
+        name="countermodel_witness_audit",
+        description="Audit Refuted and Undecidable claims for countermodels or missing premises.",
     )
-    def prompt_belnap_audit(sequent_id: str, state_id: str = "") -> str:
+    def prompt_witness_audit(sequent_id: str, state_id: str = "") -> str:
         return render_mcp_prompt(
-            prompt_name="belnap_countermodel_audit",
+            prompt_name="countermodel_witness_audit",
             store=store,
             sequent_id=sequent_id,
             state_id=state_id,
         )
 
     @mcp.prompt(
-        name="explanaria_algebra_probe",
-        description="Probe algebraic expressions in SymPy + Explanaria to synthesize an intermediate have/calc step.",
+        name="algebra_identity_probe",
+        description="Probe algebraic expressions in SymPy to synthesize an intermediate have/calc step.",
     )
-    def prompt_explanaria_probe(sequent_id: str, expression: str = "") -> str:
+    def prompt_algebra_probe(sequent_id: str, expression: str = "") -> str:
         return render_mcp_prompt(
-            prompt_name="explanaria_algebra_probe",
+            prompt_name="algebra_identity_probe",
             store=store,
             sequent_id=sequent_id,
             expression=expression,

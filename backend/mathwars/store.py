@@ -763,7 +763,7 @@ class MathWarsStore:
                 )
                 for c in sheet_obj.cells:
                     if c.role in ("claim", "calc", "goal"):
-                        c.val4 = "T"
+                        c.status = "proved"
                 vec, src = embed_fn(
                     lean_body=seed.lean_body,
                     fitch_summary=seed.commentary,

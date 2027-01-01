@@ -150,7 +150,7 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     sub = r_sub.json()
     assert sub["accepted"] is True
     assert sub["solver_count"] >= 2
-    assert sub["sheet"]["val4_summary"]["T"] >= 1
+    assert sub["sheet"]["status_summary"]["proved"] >= 1
 
     # 7. Solutions are now UNLOCKED and ranked by RACE+RM3+MMR on Clear / Clever axes
     r_gal = client.get(f"/api/sequents/{seq_id}/solutions?axis=clear&mmr_lambda=0.7")
@@ -166,13 +166,38 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     assert r_vote.status_code == 200
     assert r_vote.json()["applied_damping_weight"] > 0.0
 
-    # 9. Explanaria + SymPy MathJSON endpoint works end-to-end
+    # 9. Symbolic algebra MathJSON endpoint works end-to-end
     r_alg = client.post("/api/algebra/eval", json={"expression": "2*a*x <= x^2 + a^2", "params": {"a": 1.5}})
     assert r_alg.status_code == 200
     alg_json = r_alg.json()
     assert len(alg_json["plot"]["series"]) == 2
     assert isinstance(alg_json["plot"]["series"][0]["math_json"], list)
     assert isinstance(alg_json["pods"][0]["math_json"], list)
+
+    # 10. Closing the open `?` goal hole via `/api/dag/step` (`@sheet`) automatically verifies & unlocks Solutions
+    r_seq2 = client.get("/api/sequents/fitch_contrapositive")
+    assert r_seq2.status_code == 200
+    seq2 = r_seq2.json()
+    r_auto = client.post(
+        "/api/dag/step",
+        json={
+            "sequent_id": "fitch_contrapositive",
+            "parent_state_id": seq2["root_state_id"],
+            "op": [
+                "@sheet",
+                [
+                    {"id": "a1", "depth": 1, "role": "hypothesis", "label": "hnq", "formula": "¬Q", "rule": "Hypothesis"},
+                    {"id": "a2", "depth": 2, "role": "hypothesis", "label": "hp", "formula": "P", "rule": "Hypothesis"},
+                    {"id": "c1", "depth": 2, "role": "claim", "label": "hq", "formula": "Q", "rule": "→E", "refs": ["hpq", "hp"]},
+                    {"id": "g1", "depth": 2, "role": "goal", "formula": "False", "rule": "¬E", "refs": ["hnq", "hq"]},
+                ],
+            ],
+        },
+    )
+    assert r_auto.status_code == 200
+    assert r_auto.json()["auto_solved"] is True
+    r_gal2 = client.get("/api/sequents/fitch_contrapositive/solutions")
+    assert r_gal2.json()["unlocked"] is True
 
 
 def test_builtin_mcp_catalog_prompts_memory_and_tool_agent(tmp_path: Path) -> None:

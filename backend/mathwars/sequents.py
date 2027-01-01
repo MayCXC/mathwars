@@ -1,10 +1,4 @@
-"""Curated MathWars Sequents across 4 Theories (Fitch Logic, Applied Algebra, Number Theory, Prove or Disprove).
-
-Every Sequent carries a locked Lean 4 theorem signature (SHA-256) verified against pure
-Lean 4 v4.37 Core + `MathWarsLib`, paired with a starter homoiconic Fitch `Sheet` (with
-normative `MathJSON` expressions, Explanaria `Domain` bounds, and Belnap A4 4VL states),
-an optional Explanaria expression, and reference Solutions spanning distinct styles.
-"""
+"""Curated MathWars Sequents across 4 Theories (Fitch Logic, Applied Algebra, Number Theory, Prove or Disprove)."""
 
 from __future__ import annotations
 
@@ -104,7 +98,7 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
             "Open a subordinate proof with `intro hp` to assume P.",
             "Derive `hq : Q` using `hpq hp`, then `exact hqr hq`.",
         ),
-        starter_lean="  intro hp\n  have hq : Q := by exact hpq hp\n  exact hqr hq",
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Ada (Fitch)",
@@ -137,7 +131,7 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
             "¬P is definitionally `P → False`.",
             "Assume `hnq : ¬Q` and `hp : P` in nested subordinate proofs, derive `Q`, and apply `hnq`.",
         ),
-        starter_lean="  intro hnq\n  intro hp\n  have hq : Q := by exact hpq hp\n  exact hnq hq",
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Noether",
@@ -173,7 +167,7 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
             "Split `h` into `hp : P` and `hqr : Q ∨ R` with `rcases h with ⟨hp, hq | hr⟩`.",
             "Use `Or.inl ⟨hp, hq⟩` and `Or.inr ⟨hp, hr⟩`.",
         ),
-        starter_lean="  rcases h with ⟨hp, hq | hr⟩\n  · exact Or.inl ⟨hp, hq⟩\n  · exact Or.inr ⟨hp, hr⟩",
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Gentzen",
@@ -205,15 +199,12 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
         tier=2,
         title="Difference of Squares",
         polarity="prove",
-        prompt=(
-            "Inspect `x^2 - a^2 = (x - a)*(x + a)` on the Explanaria domain canvas, then prove "
-            "a² - b² = (a - b)(a + b) over ℤ via a `calc` chain or ring distributivity."
-        ),
+        prompt=("Prove that for all integers a, b, a² − b² = (a − b)(a + b) via ring distributivity."),
         theorem_name="sequent_diff_squares",
         theorem_signature="(a b : Int) : a * a - b * b = (a - b) * (a + b)",
-        repl_expression="x^2 - a^2 = (x - a)*(x + a)",
+        repl_expression="a^2 - b^2 = (a - b)*(a + b)",
         hints=("Expand `(a - b) * (a + b)` using `Int.sub_mul` and `Int.mul_add`, or cite `MathWars.int_sq_sub_sq`.",),
-        starter_lean=("  calc\n    a * a - b * b = (a - b) * (a + b) := by exact MathWars.int_sq_sub_sq a b"),
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Emmy",
@@ -245,22 +236,15 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
         tier=3,
         title="Integer AM-GM via Square Completion",
         polarity="prove",
-        prompt=(
-            "Graph `x^2 + a^2` against `2*a*x` on the Explanaria canvas and drag domain slider `a` "
-            "to watch tangency at x = a. Prove ∀ a b : ℤ, 2ab ≤ a² + b² via (a - b)² ≥ 0."
-        ),
+        prompt=("Prove that for all integers a, b, 2ab ≤ a² + b² by completing the square (a − b)² ≥ 0."),
         theorem_name="sequent_am_gm",
         theorem_signature="(a b : Int) : 2 * a * b ≤ a * a + b * b",
-        repl_expression="2*a*x <= x^2 + a^2",
+        repl_expression="2*a*b <= a^2 + b^2",
         hints=(
             "Introduce `have hsq : 0 ≤ (a - b) * (a - b) := by exact MathWars.int_sq_nonneg (a - b)`.",
             "Expand `(a - b) * (a - b)` via `MathWars.int_sub_sq a b`, then close with `omega`.",
         ),
-        starter_lean=(
-            "  have hsq : 0 ≤ (a - b) * (a - b) := by exact MathWars.int_sq_nonneg (a - b)\n"
-            "  have hexp : (a - b) * (a - b) = a * a - 2 * a * b + b * b := by exact MathWars.int_sub_sq a b\n"
-            "  omega"
-        ),
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Cauchy",
@@ -290,22 +274,15 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
         tier=3,
         title="Quadratic Cauchy-Schwarz Bound",
         polarity="prove",
-        prompt=(
-            "Plot `(x + a)^2` vs `2*(x^2 + a^2)` across the domain interval. Prove that for all "
-            "integers a, b, (a + b)² ≤ 2(a² + b²)."
-        ),
+        prompt=("Prove that for all integers a, b, (a + b)² ≤ 2(a² + b²)."),
         theorem_name="sequent_sq_sum_bound",
         theorem_signature="(a b : Int) : (a + b) * (a + b) ≤ 2 * (a * a + b * b)",
-        repl_expression="(x + a)^2 <= 2*(x^2 + a^2)",
+        repl_expression="(a + b)^2 <= 2*(a^2 + b^2)",
         hints=(
             "Use `MathWars.int_add_sq a b` to expand `(a + b)²`.",
             "Combine with AM-GM (`MathWars.int_am_gm a b`) and close with `omega`.",
         ),
-        starter_lean=(
-            "  have h1 : (a + b) * (a + b) = a * a + 2 * a * b + b * b := by exact MathWars.int_add_sq a b\n"
-            "  have h2 : 2 * a * b ≤ a * a + b * b := by exact MathWars.int_am_gm a b\n"
-            "  omega"
-        ),
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Schwarz",
@@ -349,7 +326,7 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
             "Eliminate the existential witness with `rcases h with ⟨k, rfl⟩`.",
             "Supply witness `2 * k * k` via `refine ⟨2 * k * k, ?_⟩` and close with `omega`.",
         ),
-        starter_lean="  rcases h with ⟨k, rfl⟩\n  refine ⟨2 * k * k, ?_⟩\n  grind",
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Euclid",
@@ -375,16 +352,7 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
             "Run `induction n with | zero => rfl | succ k ih => ...`.",
             "Unfold `MathWars.sumOdds` with `simp only [MathWars.sumOdds]`, rewrite `ih`, and expand `(k+1)*(k+1)`.",
         ),
-        starter_lean=(
-            "  induction n with\n"
-            "  | zero => rfl\n"
-            "  | succ k ih =>\n"
-            "    simp only [MathWars.sumOdds]\n"
-            "    rw [ih]\n"
-            "    have ha : (k + 1) * (k + 1) = (k + 1) * k + (k + 1) * 1 := Nat.mul_add (k + 1) k 1\n"
-            "    have hb : (k + 1) * k = k * k + 1 * k := Nat.add_mul k 1 k\n"
-            "    omega"
-        ),
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Pythagoras",
@@ -422,15 +390,7 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
             "Induct on `n`: base case is `rfl`.",
             "In `succ k ih`, unfold `MathWars.sumTo`, distribute `2 * (sumTo k + (k + 1))`, and apply `ih`.",
         ),
-        starter_lean=(
-            "  induction n with\n"
-            "  | zero => rfl\n"
-            "  | succ k ih =>\n"
-            "    simp only [MathWars.sumTo]\n"
-            "    have h1 : 2 * (MathWars.sumTo k + (k + 1)) = 2 * MathWars.sumTo k + 2 * (k + 1) := Nat.mul_add ..\n"
-            "    rw [h1, ih]\n"
-            "    grind"
-        ),
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Gauss",
@@ -450,25 +410,22 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
             ),
         ),
     ),
-    # --- Theory 4: Prove or Disprove (Belnap A4 Countermodel & Refutation Arena) ---
+    # --- Theory 4: Prove or Disprove ---
     SequentSpec(
         id="disprove_cubic_ineq",
         theory="Prove or Disprove",
         tier=3,
         title="Break the Tightened AM-GM",
         polarity="disprove",
-        prompt=(
-            "Someone conjectured ∀ a b : ℤ, 3ab ≤ a² + b². Evaluate `3*a*x <= x^2 + a^2` under "
-            "Belnap 4VL to spot the exact countermodel witness, then formally refute the claim!"
-        ),
+        prompt=("Refute the universal conjecture ∀ a b : ℤ, 3ab ≤ a² + b² by exhibiting a concrete countermodel."),
         theorem_name="sequent_disprove_3ab",
         theorem_signature=": ¬(∀ a b : Int, 3 * a * b ≤ a * a + b * b)",
-        repl_expression="3*a*x <= x^2 + a^2",
+        repl_expression="3*a*b <= a^2 + b^2",
         hints=(
             "At a = 1, b = 1: LHS is 3, RHS is 2.",
             "Introduce `intro h`, specialize `have h1 := h 1 1`, and finish with `omega`.",
         ),
-        starter_lean="  intro h\n  have h1 := h 1 1\n  omega",
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Popper",
@@ -506,7 +463,7 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
             "At n = 40, n² + n + 41 = 40(41) + 41 = 41².",
             "Use `intro h`, apply `h 40`, and provide witness `⟨41, by decide⟩`.",
         ),
-        starter_lean="  intro h\n  exact h 40 ⟨41, by decide⟩",
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="EulerGhost",
@@ -531,7 +488,7 @@ CURATED_SEQUENTS: tuple[SequentSpec, ...] = (
         theorem_signature="(n : Nat) : 2 ∣ n * (n + 1)",
         repl_expression="x*(x + 1)",
         hints=("Induct on `n` or split on parity, or inspect `MathWars.nat_mul_succ_even`.",),
-        starter_lean="  exact MathWars.nat_mul_succ_even n",
+        starter_lean="",
         seeds=(
             SeedSolution(
                 author_label="Dirichlet",

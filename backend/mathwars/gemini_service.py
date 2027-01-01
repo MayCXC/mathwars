@@ -75,7 +75,7 @@ class GeneratedSequentResponse(BaseModel):
     )
     repl_expression: str = Field(
         default="",
-        description="Optional algebraic expression/relation for the Explanaria domain & grapher pane.",
+        description="Optional algebraic expression or relation for the domain plot.",
     )
 
 
