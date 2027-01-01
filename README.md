@@ -7,16 +7,19 @@ Interactive Fitch natural-deduction and algebra workbench backed by Lean 4 (`v4.
 ### 1. Normative `MathJSON` AST & `lean-beam` Proof Obligations
 Mathematical expressions parse via a recursive-descent parser (`backend/mathwars/mathjson.py`) into normative [MathJSON](https://cortexjs.io/math-json/) S-expressions (`["LessEqual", ["Multiply", 2, "a", "b"], ["Add", ["Multiply", "a", "a"], ["Multiply", "b", "b"]]]`, with `{"num": "..."}` arbitrary-precision integers and `["Rational", p, q]` exact rationals). Unfilled proof holes project into `lean-beam`'s `Beam.LSP.Lib.ProofState` (`{"goals": [{"userName", "goalPrefix", "target", "target_math_json", "hyps": [...]}]}`).
 
-### 2. Multi-Layer Fitch Sheet, Hazel Hole Verification, and Domain Counterexamples
+### 2. Multi-Layer Fitch Sheet, $`\mathbf{2} \times \mathbf{2}`$ Epistemic Lattice, and Orthogonal Error Holes
 Derivations are represented as a flat depth-tagged `Cell` array (`domain` | `hypothesis` | `let` | `claim` | `calc` | `goal`) in `backend/mathwars/sheet.py`:
 
 1. **Subordinate-Bar Scope Visibility:** A prior row $`i < j`$ belongs to context $`\Gamma`$ at row $`j`$ iff its enclosing vertical Fitch bar remains open across $`[i, j]`$:
 ```math
 \min_{k \in [i,\, j]} \mathrm{depth}[k] \ge \mathrm{depth}[i]
 ```
-2. **Orthogonal Syntactic Verification & Model-Theoretic Satisfaction:** Every row separates syntactic proof checking from semantic domain evaluation over $`S_\Gamma = \{w \in \mathcal{D} \mid \Gamma(w)\}`$:
-   - **Proof-kernel verification (`verified` | `indeterminate` | `erroneous`):** Checked steps with zero open holes or diagnostics are `verified`; unfilled typed holes (`◯`) are `indeterminate` while sibling lines continue evaluating; localized Lean or scope errors wrap the offending row in an `erroneous` non-empty hole membrane without halting sibling rows.
-   - **Exact rational & Boolean domain sweep (`witness`, `counterexample`):** Evaluates active scope domains in exact `fractions.Fraction` and Boolean arithmetic, surfacing any counterexample $`w_- \in S_\Gamma \setminus S_\varphi`$ immediately (pruning invalid MCTS candidate steps in $`< 1\mathrm{ms}`$).
+2. **Product Join-Semilattice $`(p, r) \in \{0, 1\}^2`$ & Orthogonal Hole State:** Two decoupled monotone passes compute `proved_bit` $`p \in \{0, 1\}`$ (Lean 4 kernel verification) and `refuted_bit` $`r \in \{0, 1\}`$ (exact `fractions.Fraction` / Boolean counterexample $`w_- \in S_\Gamma \setminus S_\varphi`$), forming the 4-element epistemic join-semilattice $`(p_1, r_1) \sqcup (p_2, r_2) = (p_1 \lor p_2,\; r_1 \lor r_2)`$:
+   - `indeterminate` $`(0, 0)`$: neither proved nor refuted yet.
+   - `proved` $`(1, 0)`$: verified by Lean 4 (`0` open holes in its subderivation).
+   - `refuted` $`(0, 1)`$: exact counterexample $`w_- \models \Gamma \land \neg\varphi`$ found (pruning invalid MCTS steps in $`< 1\mathrm{ms}`$).
+   - `contradiction` $`(1, 1)`$: inconsistent active hypotheses ($`\Gamma \vdash \bot`$), discharging an enclosing `¬I` / `by_contra` subordinate bar.
+   - **Orthogonal Hole Syntax (`empty_hole` | `filled` | `error_hole`):** Unfilled obligations (`◯`) and localized Lean/scope syntax diagnostics (`error_hole` membranes) remain strictly separate from proposition truth/refutation.
 3. **Rule Generalization from Closed Subproofs:** Closed subordinate Fitch blocks generalize their flagged variables into pattern wildcards (`Pattern(from) -> Pattern(to)`), becoming reusable rewrite and inference rules alongside Theory lemmas.
 
 ### 3. Declarative Dragging Manuscript & Per-Row Domain Probes (`frontend/`)

@@ -131,7 +131,8 @@ def evaluate_algebra_repl(
     pods: list[dict[str, Any]] = []
     plot_series: list[dict[str, Any]] = []
     counterexample: dict[str, Any] | None = None
-    verification = "indeterminate"
+    proved_bit = False
+    refuted_bit = False
     witness: dict[str, str] | None = None
     counterexample_witness: dict[str, str] | None = None
     suggested_lean_step: str = ""
@@ -175,9 +176,10 @@ def evaluate_algebra_repl(
             )
 
         witness, counterexample_witness, counterexample = _probe_relation_exact(rel_mj, lhs, rhs, free_syms)
+        refuted_bit = counterexample_witness is not None
 
         if op in ("=", "==") and diff == 0:
-            verification = "verified"
+            proved_bit = True
             pods.append(
                 {
                     "title": "Symbolic Identity",
@@ -291,10 +293,12 @@ def evaluate_algebra_repl(
     primary_var_name = "x" if any(s.name == "x" for s in all_syms) else (all_syms[0].name if all_syms else "x")
     slider_vars = [s.name for s in all_syms if s.name not in (primary_var_name, "y")]
 
+    from .sheet import lattice_from_bits
+
     return {
         "expression": raw,
         "math_json": expr_to_mathjson(raw),
-        "verification": verification,
+        "lattice": lattice_from_bits(proved_bit, refuted_bit),
         "witness": witness,
         "counterexample_witness": counterexample_witness,
         "pods": pods,

@@ -12,8 +12,10 @@ export type MathJson =
       sourceOffsets?: [number, number];
     };
 
-/** Hazel Deriver (Zhong & Omar 2025, arXiv:2506.10781 §III-B) 3-state proof verification status. */
-export type VerificationStatus = "verified" | "indeterminate" | "erroneous";
+/** Motivated 2 x 2 epistemic join-semilattice `(p, r)` from decoupled proof (`p`) and refutation (`r`) passes. */
+export type LatticeStatus = "indeterminate" | "proved" | "refuted" | "contradiction";
+/** Orthogonal syntax/hole state (Hazel Deriver / POPL '24 localized error holes). */
+export type HoleKind = "empty_hole" | "filled" | "error_hole";
 export type CellRole = "domain" | "hypothesis" | "let" | "claim" | "calc" | "goal";
 
 export interface DomainSpec {
@@ -38,8 +40,11 @@ export interface SheetCell {
   plotted: boolean;
   plot_color: string;
   domain: DomainSpec | null;
-  verification: VerificationStatus;
-  verification_label: string;
+  hole_kind: HoleKind;
+  lattice: LatticeStatus;
+  lattice_label: string;
+  proved_bit: boolean;
+  refuted_bit: boolean;
   witness: Record<string, string> | null;
   counterexample: Record<string, string> | null;
   vacuous_hypotheses: boolean;
@@ -86,7 +91,8 @@ export interface SheetData {
     series: PlotSeriesSpec[];
   };
   rules: TheoryRule[];
-  verification_summary: Record<VerificationStatus, number>;
+  lattice_summary: Record<LatticeStatus, number>;
+  hole_summary: Record<HoleKind, number>;
   counterexample_count: number;
   last_op: unknown[];
   reflection_log: string;
@@ -123,7 +129,21 @@ export interface VerificationData {
   diagnostics: KernelDiagnostic[];
   goal_summary: string;
   proof_state: { goals: BeamGoal[] };
+  try_this?: string[];
   error_reason: string;
+}
+
+export interface WorkspaceSymbolHint {
+  name: string;
+  signature: string;
+}
+
+export interface RowProbeResponse {
+  lean_body: string;
+  sheet: SheetData;
+  focus_cell: SheetCell | null;
+  verification: VerificationData;
+  symbols: WorkspaceSymbolHint[];
 }
 
 export interface ProofNode {

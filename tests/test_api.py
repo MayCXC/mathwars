@@ -1,4 +1,4 @@
-"""End-to-end API, Proof-DAG CRDT, zero-trust Lean kernel guardrail, Clear/Clever Solutions, and MCP tests."""
+"""End-to-end API, Proof-DAG CRDT, stateless row probe, zero-trust Lean kernel guardrail, Clear/Clever Solutions, and MCP tests."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from mathwars.app import create_app
 from mathwars.config import Settings
 from mathwars.gemini_service import GeminiService
 from mathwars.lean_kernel import (
+    KernelDiagnostic,
     LeanKernelVerifier,
     VerificationResult,
     static_check_proof_body,
@@ -19,8 +20,8 @@ from mathwars.store import MathWarsStore
 class _MockLeanVerifier(LeanKernelVerifier):
     """Deterministic test double that still runs real static guardrails (`sorry`, `axiom`, `native_decide`)."""
 
-    def __init__(self) -> None:
-        super().__init__(lean_env_dir=Path("."), timeout_s=5.0, use_bwrap=False)
+    def __init__(self, lean_env_dir: Path | None = None) -> None:
+        super().__init__(lean_env_dir=lean_env_dir or Path("."), timeout_s=5.0)
 
     def status(self) -> dict:
         return {"available": True, "mode": "test-double"}
@@ -45,13 +46,24 @@ class _MockLeanVerifier(LeanKernelVerifier):
                 error_reason=errs[0],
             )
         if "FAIL_KERNEL" in tactic_body:
+            first_cid = next(iter((line_to_fitch_id or {}).values()), None)
             return VerificationResult(
                 verified=False,
                 kernel_available=True,
                 elapsed_ms=3,
+                diagnostics=(
+                    KernelDiagnostic(
+                        line=1,
+                        col=2,
+                        severity="error",
+                        message="type mismatch",
+                        fitch_line_id=first_cid,
+                    ),
+                ),
                 proof_state={"goals": []},
                 error_reason="type mismatch",
             )
+        try_this = ("exact MathWars.int_am_gm a b",) if "exact?" in tactic_body else ()
         return VerificationResult(
             verified=not allow_sorry,
             kernel_available=True,
@@ -59,15 +71,16 @@ class _MockLeanVerifier(LeanKernelVerifier):
             axioms=("propext", "Quot.sound"),
             constructive=True,
             proof_state={"goals": []},
+            try_this=try_this,
         )
 
 
 def _make_test_client(tmp_path: Path) -> TestClient:
+    real_lean_env = Path(__file__).resolve().parents[1] / "lean_env"
     cfg = Settings(
         embedding_dim=64,
-        lean_env=tmp_path,
+        lean_env=real_lean_env,
         lean_timeout_s=5.0,
-        use_bwrap=False,
         storage="sqlite",
         sqlite_path=tmp_path / "test_mathwars.db",
         firestore_prefix="test_",
@@ -79,7 +92,7 @@ def _make_test_client(tmp_path: Path) -> TestClient:
     app = create_app(
         settings=cfg,
         store=store,
-        verifier=_MockLeanVerifier(),
+        verifier=_MockLeanVerifier(lean_env_dir=real_lean_env),
         gemini=GeminiService(cfg, enabled=False),
     )
     return TestClient(app)
@@ -110,7 +123,38 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     assert isinstance(seq["signature_math_json"], list)
     root_state_id = seq["root_state_id"]
 
-    # 3. Step Proof-DAG via homoiconic Level-2 S-expression op
+    # 3. Stateless `/api/proof/probe` checks in-place draft & symbols without mutating Proof-DAG
+    r_amgm = client.get("/api/sequents/alg_am_gm_int").json()
+    draft_sheet = r_amgm["starter_sheet"]
+    draft_sheet["cells"].insert(
+        -1,
+        {
+            "id": "probe_draft",
+            "depth": 0,
+            "role": "claim",
+            "label": "h_try",
+            "formula": "2 * a * b ≤ a * a + b * b",
+            "rule": "Have",
+            "tactic": "exact?",
+        },
+    )
+    r_probe = client.post(
+        "/api/proof/probe",
+        json={
+            "sequent_id": "alg_am_gm_int",
+            "sheet": draft_sheet,
+            "focus_cell_id": "probe_draft",
+            "symbol_query": "int_sq",
+        },
+    )
+    assert r_probe.status_code == 200
+    probe_json = r_probe.json()
+    assert probe_json["verification"]["try_this"] == ["exact MathWars.int_am_gm a b"]
+    assert any("int_sq" in s["name"] for s in probe_json["symbols"])
+    # Confirm Proof-DAG was NOT mutated by speculative probing
+    assert len(client.get("/api/sequents/alg_am_gm_int/dag").json()["nodes"]) == 1
+
+    # 4. Step Proof-DAG via homoiconic Level-2 S-expression op
     r_step = client.post(
         "/api/dag/step",
         json={
@@ -125,17 +169,17 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     assert child_node["parent_id"] == root_state_id
     assert len(r_step.json()["nodes"]) >= 2
 
-    # 4. Solutions view is LOCKED before solving
+    # 5. Solutions view is LOCKED before solving
     r_locked = client.get(f"/api/sequents/{seq_id}/solutions")
     assert r_locked.status_code == 200
     assert r_locked.json()["unlocked"] is False
 
-    # 5. Attempting to cheat with `sorry` fails verification
+    # 6. Attempting to cheat with `sorry` fails verification
     r_bad = client.post("/api/proof/submit", json={"sequent_id": seq_id, "lean_body": "  sorry"})
     assert r_bad.status_code == 200
     assert r_bad.json()["accepted"] is False
 
-    # 6. Submitting a valid proof verifies & unlocks Solutions
+    # 7. Submitting a valid proof verifies & unlocks Solutions
     valid_lean = "  intro hp\n  have hq : Q := by exact hpq hp\n  exact hqr hq"
     r_sub = client.post(
         "/api/proof/submit",
@@ -150,9 +194,9 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     sub = r_sub.json()
     assert sub["accepted"] is True
     assert sub["solver_count"] >= 2
-    assert sub["sheet"]["verification_summary"]["verified"] >= 1
+    assert sub["sheet"]["lattice_summary"]["proved"] >= 1
 
-    # 7. Solutions are now UNLOCKED and ranked by RACE+RM3+MMR on Clear / Clever axes
+    # 8. Solutions are now UNLOCKED and ranked by RACE+RM3+MMR on Clear / Clever axes
     r_gal = client.get(f"/api/sequents/{seq_id}/solutions?axis=clear&mmr_lambda=0.7")
     assert r_gal.status_code == 200
     gal = r_gal.json()
@@ -160,13 +204,13 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     assert len(gal["solutions"]) >= 2
     assert gal["ranking_engine"] == "RACE-LSH-KDE + RM3 + MMR"
 
-    # 8. Clear & Clever voting works after solve
+    # 9. Clear & Clever voting works after solve
     sol_id = gal["solutions"][0]["id"]
     r_vote = client.post(f"/api/solutions/{sol_id}/vote", json={"axis": "clear", "value": 1.0})
     assert r_vote.status_code == 200
     assert r_vote.json()["applied_damping_weight"] > 0.0
 
-    # 9. Symbolic algebra MathJSON endpoint works end-to-end
+    # 10. Symbolic algebra MathJSON endpoint works end-to-end
     r_alg = client.post("/api/algebra/eval", json={"expression": "2*a*x <= x^2 + a^2", "params": {"a": 1.5}})
     assert r_alg.status_code == 200
     alg_json = r_alg.json()
@@ -174,7 +218,7 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
     assert isinstance(alg_json["plot"]["series"][0]["math_json"], list)
     assert isinstance(alg_json["pods"][0]["math_json"], list)
 
-    # 10. Closing the open `?` goal hole via `/api/dag/step` (`@sheet`) automatically verifies & unlocks Solutions
+    # 11. Closing the open `?` goal hole via `/api/dag/step` (`@sheet`) automatically verifies & unlocks Solutions
     r_seq2 = client.get("/api/sequents/fitch_contrapositive")
     assert r_seq2.status_code == 200
     seq2 = r_seq2.json()
@@ -218,7 +262,6 @@ def test_sequent_dag_solve_unlock_clear_clever_vote_and_grouping(tmp_path: Path)
 def test_builtin_mcp_catalog_prompts_memory_and_tool_agent(tmp_path: Path) -> None:
     client = _make_test_client(tmp_path)
 
-    # 1. MCP 3-pillar catalog (Tools + Prompts + Resources)
     r_cat = client.get("/api/mcp/catalog")
     assert r_cat.status_code == 200
     cat = r_cat.json()
@@ -226,12 +269,10 @@ def test_builtin_mcp_catalog_prompts_memory_and_tool_agent(tmp_path: Path) -> No
     assert len(cat["prompts"]) == 4
     assert len(cat["resources"]) == 4
 
-    # 2. Hydrated MCP prompt rendering
     r_pr = client.get("/api/mcp/prompts/fitch_guided_derivation?sequent_id=alg_am_gm_int")
     assert r_pr.status_code == 200
     assert "sequent_am_gm" in r_pr.json()["rendered"]
 
-    # 3. Persistent solver memory CRUD with normative MathJSON AST projection
     r_mem = client.post(
         "/api/memory",
         json={
@@ -249,7 +290,6 @@ def test_builtin_mcp_catalog_prompts_memory_and_tool_agent(tmp_path: Path) -> No
     assert r_mem_list.status_code == 200
     assert len(r_mem_list.json()["memories"]) == 1
 
-    # 4. Built-in Agent · MCP chat executes homoiconic Level-2 tool call and updates Proof-DAG
     r_seq = client.get("/api/sequents/alg_am_gm_int")
     root_sid = r_seq.json()["root_state_id"]
     r_chat = client.post(
@@ -266,7 +306,6 @@ def test_builtin_mcp_catalog_prompts_memory_and_tool_agent(tmp_path: Path) -> No
     assert chat_res["tool_traces"][0]["tool"] == "step_proof_dag"
     assert len(chat_res["nodes"]) >= 2
 
-    # 5. Delete memory entry
     r_del = client.delete(f"/api/memory/{saved_mem['id']}")
     assert r_del.status_code == 200
     assert r_del.json()["deleted"] is True
@@ -274,16 +313,14 @@ def test_builtin_mcp_catalog_prompts_memory_and_tool_agent(tmp_path: Path) -> No
 
 def test_pydantic_settings_and_native_genai_env_precedence(monkeypatch) -> None:
     monkeypatch.setenv("MATHWARS_STORAGE", "firestore")
-    monkeypatch.setenv("MATHWARS_USE_BWRAP", "false")
-    monkeypatch.setenv("MATHWARS_RATE_LIMIT_RPM", "120")
+    monkeypatch.setenv("MATHWARS_RATE_LIMIT_RPM", "150")
     cfg = Settings()
     assert cfg.storage == "firestore"
-    assert cfg.use_bwrap is False
-    assert cfg.rate_limit_rpm == 120
+    assert cfg.rate_limit_rpm == 150
+    assert not hasattr(cfg, "use_bwrap")
     assert not hasattr(cfg, "gemini_api_key")
     assert not hasattr(cfg, "firestore_project")
 
-    # Verify GeminiService delegates credential detection directly to google.genai.Client()
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
@@ -294,7 +331,6 @@ def test_pydantic_settings_and_native_genai_env_precedence(monkeypatch) -> None:
     assert svc_gemini.configured is True
     assert svc_gemini._get_client()._api_client.api_key == "test-gemini-key"
 
-    # Official google-genai precedence: GOOGLE_API_KEY overrides GEMINI_API_KEY when both exist
     monkeypatch.setenv("GOOGLE_API_KEY", "test-google-key")
     svc_both = GeminiService(cfg)
     assert svc_both._get_client()._api_client.api_key == "test-google-key"

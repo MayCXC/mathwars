@@ -1,4 +1,4 @@
-"""Tests for normative MathJSON, lean-beam ProofState, Hazel 3-state verification + domain counterexamples, subproof rule generalization, and PUCT MCTS."""
+"""Tests for normative MathJSON, lean-beam ProofState, 2x2 (p, r) epistemic lattice + orthogonal error holes, subproof rule generalization, and PUCT MCTS."""
 
 from __future__ import annotations
 
@@ -16,7 +16,10 @@ from mathwars.mathjson import (
 from mathwars.mcts import run_mcts_search
 from mathwars.sheet import (
     extract_active_rules,
+    lattice_from_bits,
+    lattice_join,
     lean_to_sheet,
+    mark_sheet_kernel_verified,
     parse_homoiconic_fitch,
     reduce_sheet,
     sheet_to_lean,
@@ -60,7 +63,16 @@ def test_lean_beam_proof_state_projection() -> None:
     assert g["hyps"][0]["type_math_json"] == "NaturalNumbers"
 
 
-def test_hazel_verification_states_and_domain_counterexamples() -> None:
+def test_product_2x2_lattice_and_orthogonal_error_holes() -> None:
+    # Verify semilattice laws on `(p, r) in 2 x 2`
+    assert lattice_from_bits(False, False) == "indeterminate"
+    assert lattice_from_bits(True, False) == "proved"
+    assert lattice_from_bits(False, True) == "refuted"
+    assert lattice_from_bits(True, True) == "contradiction"
+    assert lattice_join("proved", "refuted") == "contradiction"
+    assert lattice_join("indeterminate", "proved") == "proved"
+    assert lattice_join("indeterminate", "refuted") == "refuted"
+
     sheet = lean_to_sheet(
         "  have h_amgm : 2 * a * b ≤ a * a + b * b := by omega\n"
         "  have h_tight : 3 * a * b ≤ a * a + b * b := by omega\n"
@@ -71,17 +83,18 @@ def test_hazel_verification_states_and_domain_counterexamples() -> None:
     claims = [c for c in sheet.cells if c.role == "claim"]
     assert len(claims) == 3
 
-    # 1. Valid universal inequality has 0 counterexamples and awaits kernel verification (`indeterminate`)
-    assert claims[0].verification == "indeterminate"
+    # 1. Valid universal inequality has `(0, 0) = indeterminate` before Lean check
+    assert claims[0].lattice == "indeterminate"
     assert claims[0].counterexample is None
     assert claims[0].witness is not None
 
-    # 2. `3ab <= a^2 + b^2` directly surfaces its counterexample (e.g. a=1, b=1) alongside satisfying witness (a=0, b=0)
-    assert claims[1].verification == "indeterminate"
+    # 2. `3ab <= a^2 + b^2` has exact counterexample `(1, 1)` -> `(0, 1) = refuted` (even though `(0, 0)` satisfies open formula!)
+    assert claims[1].lattice == "refuted"
     assert claims[1].counterexample is not None
     assert claims[1].witness is not None
 
-    # 3. Universally false claim (`a^2 + 1 <= 0`) has counterexample and no satisfying witness
+    # 3. Universally false claim (`a^2 + 1 <= 0`) has `(0, 1) = refuted` and no positive witness
+    assert claims[2].lattice == "refuted"
     assert claims[2].counterexample is not None
     assert claims[2].witness is None
 
@@ -93,7 +106,17 @@ def test_hazel_verification_states_and_domain_counterexamples() -> None:
     s_negated = reduce_sheet(sheet, f"(@negate {claims[2].id})")
     neg_cell = next(c for c in s_negated.cells if c.id == claims[2].id)
     assert ">" in neg_cell.formula
-    assert neg_cell.counterexample is None
+    assert neg_cell.lattice == "indeterminate"
+
+    # Inside a `¬I` subordinate bar, verifying `False` (`⊥`) reaches `(1, 1) = contradiction`!
+    contra_sheet = lean_to_sheet(
+        "  intro hnq\n  intro hp\n  have hq : Q := by exact hpq hp\n  exact hnq hq",
+        theorem_name="t_contra",
+        theorem_signature="{P Q : Prop} (hpq : P → Q) : ¬Q → ¬P",
+    )
+    mark_sheet_kernel_verified(contra_sheet, full_verified=True)
+    bot_goal = next(c for c in contra_sheet.cells if c.role == "goal")
+    assert bot_goal.lattice == "contradiction"
 
     # Multi-row `@plot` toggle updates figure series projection cleanly
     s_plotted = reduce_sheet(sheet, ["@plot", [claims[0].id, claims[1].id], True])
@@ -106,12 +129,19 @@ def test_fitch_subordinate_scope_visibility_and_subproof_rule_extraction() -> No
         " 1 | [a : Int ∈ -4..4]                        [Flagged]\n"
         " 2 | | h_sub : a > 0                          [Hypothesis]\n"
         " 3 | | h_pos : a ≥ 1                          [Have h_sub]\n"
-        " 4 | h_leak : a ≥ 1                           [Reit h_pos]\n"
+        " 4 | h_leak_false : a ≥ 1                     [Reit h_pos]\n"
+        " 5 | h_leak_true : a = a                      [Reit h_pos]\n"
     )
     sheet = parse_homoiconic_fitch(fitch_src, theorem_name="t_scope", theorem_signature="(a : Int) : a = a")
     assert sheet.cells[2].scope_error == ""
+    # Row 4 leaks `a >= 1` outside `a > 0`: both an `error_hole` citation AND `refuted` at `a = -4`!
     assert "Discharged subordinate proof" in sheet.cells[3].scope_error
-    assert sheet.cells[3].verification == "erroneous"
+    assert sheet.cells[3].hole_kind == "error_hole"
+    assert sheet.cells[3].lattice == "refuted"
+    # Row 5 cites discharged `h_pos` for `a = a`: `error_hole` syntax while proposition stays `indeterminate`!
+    assert "Discharged subordinate proof" in sheet.cells[4].scope_error
+    assert sheet.cells[4].hole_kind == "error_hole"
+    assert sheet.cells[4].lattice == "indeterminate"
     rules = extract_active_rules(sheet)
     assert any(r.get("from_subproof") for r in rules)
     compiled = sheet_to_lean(sheet)
@@ -121,7 +151,7 @@ def test_fitch_subordinate_scope_visibility_and_subproof_rule_extraction() -> No
 def test_proof_dag_crdt_and_puct_mcts(tmp_path: Path) -> None:
     class _FastVerifier(LeanKernelVerifier):
         def __init__(self) -> None:
-            super().__init__(lean_env_dir=tmp_path, timeout_s=2.0, use_bwrap=False)
+            super().__init__(lean_env_dir=tmp_path, timeout_s=2.0)
 
         def verify(
             self, *, theorem_name: str, theorem_signature: str, tactic_body: str, **kwargs

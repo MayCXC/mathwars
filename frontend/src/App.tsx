@@ -8,12 +8,17 @@ import {
   getSequentDag,
   getSolutions,
   listSequents,
+  probeRowDraft,
   stepDag,
   subscribeSequentDag,
   voteSolution,
 } from "./api";
 import { DomainFigure, type WitnessPointState } from "./DomainFigure";
-import { FitchStage, type InlineRowEditTarget } from "./FitchStage";
+import {
+  FitchStage,
+  type InlineRowEditTarget,
+  type LiveRowProbeFeedback,
+} from "./FitchStage";
 import { computeRuleApplications, isCellOpenHole } from "./mathEngine";
 import type {
   ProofNode,
@@ -96,7 +101,7 @@ function parseInlineLineInput(
   let rule = "Have";
   let refs: string[] = [];
   let tactic = "";
-  const mCite = trimmed.match(/^(.+?)\s*\[([^\]]+)\]\s*$/);
+  const mCite = trimmed.match(/^(.+?)\s*\[([^\]]*)\]?\s*$/);
   if (mCite) {
     body = mCite[1].trim();
     const cite = mCite[2].trim();
@@ -335,6 +340,102 @@ export function App() {
     [activeSequent, activeNode, searchingHole],
   );
 
+  const handleProbeEditRow = useCallback(
+    async (
+      target: InlineRowEditTarget,
+      rawText: string,
+      curDepth: number,
+      signal: AbortSignal,
+    ): Promise<Omit<LiveRowProbeFeedback, "busy"> | null> => {
+      if (!activeSequent || !activeNode) return null;
+      const parsed = parseInlineLineInput(rawText, curDepth);
+      if (parsed.rawLean) return null;
+
+      const curCells = activeNode.sheet.cells;
+      let focusId = target.cellId || "probe_draft";
+      let draftCells: SheetCell[];
+
+      if (target.mode === "edit" && target.cellId) {
+        draftCells = curCells.map((c) =>
+          c.id === target.cellId
+            ? {
+                ...c,
+                depth: parsed.depth ?? curDepth,
+                role: parsed.role ?? c.role,
+                label: parsed.label ?? c.label,
+                formula: parsed.formula ?? c.formula,
+                rule: parsed.rule ?? c.rule,
+                refs: parsed.refs ?? c.refs,
+                tactic: parsed.tactic ?? c.tactic,
+              }
+            : c,
+        );
+      } else {
+        const tempCell: SheetCell = {
+          id: focusId,
+          depth: parsed.depth ?? curDepth,
+          role: parsed.role ?? "claim",
+          label: parsed.label || `h_draft`,
+          formula: parsed.formula ?? "",
+          math_json: "Nothing",
+          latex: "",
+          rule: parsed.rule ?? "Have",
+          refs: parsed.refs ?? [],
+          tactic: parsed.tactic ?? "",
+          plotted: false,
+          plot_color: "",
+          domain: null,
+          hole_kind: "filled",
+          lattice: "indeterminate",
+          lattice_label: "Indeterminate",
+          proved_bit: false,
+          refuted_bit: false,
+          witness: null,
+          counterexample: null,
+          vacuous_hypotheses: false,
+          scope_error: "",
+          diagnostic: "",
+          reflection_note: "",
+        };
+        const goalIdx = curCells.findIndex((c) => isCellOpenHole(c));
+        draftCells =
+          goalIdx >= 0
+            ? [...curCells.slice(0, goalIdx), tempCell, ...curCells.slice(goalIdx)]
+            : [...curCells, tempCell];
+      }
+
+      const symMatch = rawText.match(/(?:MathWars\.([A-Za-z0-9_']*)|(int_[A-Za-z0-9_']*)|(nat_[A-Za-z0-9_']*))$/);
+      const symbolQuery = symMatch ? (symMatch[1] ?? symMatch[2] ?? symMatch[3] ?? "int_") : "";
+
+      const res = await probeRowDraft(
+        {
+          sequentId: activeSequent.id,
+          sheet: { ...activeNode.sheet, cells: draftCells },
+          focusCellId: focusId,
+          symbolQuery,
+        },
+        signal,
+      );
+      const fc = res.focus_cell;
+      const cellDiag =
+        fc?.diagnostic ||
+        fc?.scope_error ||
+        res.verification.diagnostics.find(
+          (d) => d.severity === "error" && d.fitch_line_id === focusId,
+        )?.message ||
+        "";
+      return {
+        lattice: fc?.lattice,
+        diagnostic: cellDiag,
+        counterexample: fc?.counterexample ?? null,
+        goals: res.verification.proof_state?.goals ?? [],
+        tryThis: res.verification.try_this ?? [],
+        symbols: res.symbols ?? [],
+      };
+    },
+    [activeSequent, activeNode],
+  );
+
   const handleCommitEditRow = useCallback(
     (target: InlineRowEditTarget, rawText: string, finalDepth: number) => {
       if (!activeNode) return;
@@ -429,7 +530,7 @@ export function App() {
   const erroneousCells = useMemo(
     () =>
       (activeNode?.sheet.cells ?? []).filter(
-        (c) => c.verification === "erroneous" && (c.diagnostic || c.scope_error),
+        (c) => c.hole_kind === "error_hole" && (c.diagnostic || c.scope_error),
       ),
     [activeNode],
   );
@@ -617,6 +718,7 @@ export function App() {
               probedWitness={witness}
               editingTarget={editingTarget}
               onStartEditRow={setEditingTarget}
+              onProbeEditRow={handleProbeEditRow}
               onCommitEditRow={handleCommitEditRow}
               onTogglePlot={handleTogglePlot}
               onCommitCells={handleCommitCells}

@@ -181,6 +181,7 @@ def run_mcts_search(
                 pruned_by_witness.append(
                     {
                         "op": op,
+                        "lattice": bad_cell.lattice,
                         "counterexample": bad_cell.counterexample,
                         "witness": bad_cell.witness,
                     }

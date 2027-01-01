@@ -216,16 +216,59 @@ textarea {
   margin-bottom: 1.4rem;
 }
 
-/* Dragology ComponentHost (`<foreignObject>`) in-place row input */
+/* Dragology ComponentHost (`<foreignObject>`) in-place row input + live lean-beam probe bar */
+.hosted-fitch-editor-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  width: 100%;
+  height: 100%;
+  padding: 0.18rem 0.45rem;
+  background: var(--paper-subtle);
+  border-radius: 3px;
+}
+
 .hosted-fitch-editor {
   display: flex;
   align-items: center;
   gap: 0.45rem;
   width: 100%;
-  height: 100%;
-  padding: 0 0.4rem;
-  background: var(--paper-subtle);
-  border-radius: 3px;
+}
+
+.hosted-fitch-probe-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.79rem;
+  line-height: 1.2;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.probe-muted {
+  color: var(--ink-faint);
+  font-family: var(--font-math);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.probe-ok {
+  color: var(--ink-proved);
+}
+
+.probe-err {
+  color: var(--ink-refuted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.probe-pill {
+  font-size: 0.76rem;
+  font-style: normal;
+  font-family: var(--font-math);
+  padding: 0.05rem 0.32rem;
+  background: var(--paper-active);
+  color: var(--ink);
 }
 
 .hosted-fitch-input {

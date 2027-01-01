@@ -79,6 +79,13 @@ class SheetSyncRequest(BaseModel):
     fitch_tree: dict[str, Any] | None = None
 
 
+class ProbeRowRequest(BaseModel):
+    sequent_id: str
+    sheet: dict[str, Any]
+    focus_cell_id: str | None = None
+    symbol_query: str = ""
+
+
 class VerifyRequest(BaseModel):
     sequent_id: str
     state_id: str | None = None
@@ -194,7 +201,6 @@ def create_app(
     mw_verifier = verifier or LeanKernelVerifier(
         lean_env_dir=cfg.lean_env,
         timeout_s=cfg.lean_timeout_s,
-        use_bwrap=cfg.use_bwrap,
     )
     mw_gemini = gemini or GeminiService(cfg)
     limiter = _RateLimiter(cfg.rate_limit_rpm)
@@ -494,6 +500,54 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    # --- Stateless In-Place Row Probe (`lean-beam` + direct `LEAN_PATH` `lean --json`) ---
+
+    @app.get("/api/proof/symbols")
+    def proof_symbols(q: str = "") -> dict[str, Any]:
+        return {"symbols": mw_verifier.list_workspace_symbols(q)}
+
+    @app.post("/api/proof/probe")
+    def proof_probe(req: ProbeRowRequest, request: Request, response: Response) -> dict[str, Any]:
+        get_or_issue_solver_id(request, response)
+        seq = mw_store.get_sequent(req.sequent_id)
+        if seq is None:
+            raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
+        sheet = Sheet.from_dict(req.sheet)
+        compiled = sheet_to_lean(sheet)
+        focus_line: int | None = None
+        if req.focus_cell_id:
+            for ln_no, cid in compiled.line_to_fitch_id.items():
+                if cid == req.focus_cell_id:
+                    focus_line = ln_no
+                    break
+        ver = mw_verifier.probe_draft_sheet(
+            theorem_name=seq["theorem_name"],
+            theorem_signature=seq["theorem_signature"],
+            tactic_body=compiled.tactic_body,
+            line_to_fitch_id=compiled.line_to_fitch_id,
+            focus_body_line=focus_line,
+        )
+        err_msgs = {d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
+        if ver.kernel_available or err_msgs:
+            mark_sheet_kernel_verified(
+                sheet,
+                error_fitch_ids=set(err_msgs.keys()),
+                error_messages=err_msgs,
+                full_verified=ver.verified,
+            )
+        sheet_dict = sheet.to_dict()
+        focus_cell = next(
+            (c for c in sheet_dict["cells"] if c["id"] == req.focus_cell_id),
+            None,
+        )
+        return {
+            "lean_body": compiled.tactic_body,
+            "sheet": sheet_dict,
+            "focus_cell": focus_cell,
+            "verification": ver.to_dict(),
+            "symbols": mw_verifier.list_workspace_symbols(req.symbol_query) if req.symbol_query else [],
+        }
+
     # --- Zero-Trust Lean 4 Verification & Submission ---
 
     @app.post("/api/proof/verify")
@@ -574,12 +628,13 @@ def create_app(
             allow_sorry=False,
         )
         err_msgs = {d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id}
-        mark_sheet_kernel_verified(
-            sheet,
-            error_fitch_ids=set(err_msgs.keys()),
-            error_messages=err_msgs,
-            full_verified=ver.verified,
-        )
+        if ver.kernel_available or err_msgs:
+            mark_sheet_kernel_verified(
+                sheet,
+                error_fitch_ids=set(err_msgs.keys()),
+                error_messages=err_msgs,
+                full_verified=ver.verified,
+            )
         if not ver.verified:
             return {
                 "accepted": False,
@@ -851,7 +906,7 @@ def create_app(
             return {
                 "interaction_id": req.previous_interaction_id,
                 "model": "dag-reducer",
-                "reply": f"Applied `{user_msg}` -> Proof-DAG state `{final_sid[:8]}` ({out.get('verification_summary')}).",
+                "reply": f"Applied `{user_msg}` -> Proof-DAG state `{final_sid[:8]}` ({out.get('lattice_summary')}).",
                 "tool_traces": [
                     {
                         "tool": "step_proof_dag",
@@ -933,7 +988,7 @@ def create_app(
 
         @app.get("/")
         def serve_index() -> FileResponse:
-            return FileResponse(dist_dir / "index.html")
+            return FileResponse(dist_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
         app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="flutter_web")
 

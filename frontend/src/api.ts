@@ -1,7 +1,9 @@
 import type {
   ProofNode,
+  RowProbeResponse,
   SequentDetail,
   SequentSummary,
+  SheetData,
   SolutionsResponse,
 } from "./types";
 
@@ -128,6 +130,27 @@ export async function voteSolution(
   await requestJson(`/api/solutions/${encodeURIComponent(solutionId)}/vote`, {
     method: "POST",
     body: JSON.stringify({ axis, value: 1.0 }),
+  });
+}
+
+export async function probeRowDraft(
+  params: {
+    sequentId: string;
+    sheet: SheetData;
+    focusCellId: string;
+    symbolQuery?: string;
+  },
+  signal?: AbortSignal,
+): Promise<RowProbeResponse> {
+  return requestJson<RowProbeResponse>("/api/proof/probe", {
+    method: "POST",
+    signal,
+    body: JSON.stringify({
+      sequent_id: params.sequentId,
+      sheet: params.sheet,
+      focus_cell_id: params.focusCellId,
+      symbol_query: params.symbolQuery ?? "",
+    }),
   });
 }
 

@@ -17,7 +17,23 @@ import {
   type SubformulaOccurrence,
 } from "./mathEngine";
 import { layoutMathBox } from "./mathSvgLayout";
-import type { KernelDiagnostic, MathJson, SheetCell } from "./types";
+import type {
+  BeamGoal,
+  KernelDiagnostic,
+  MathJson,
+  SheetCell,
+  WorkspaceSymbolHint,
+} from "./types";
+
+export interface LiveRowProbeFeedback {
+  busy: boolean;
+  lattice?: SheetCell["lattice"];
+  diagnostic?: string;
+  counterexample?: Record<string, string> | null;
+  goals?: BeamGoal[];
+  tryThis?: string[];
+  symbols?: WorkspaceSymbolHint[];
+}
 
 export interface FitchDragState {
   cells: SheetCell[];
@@ -142,60 +158,166 @@ function computeFitchBarSpans(visCells: SheetCell[]): BarSpan[] {
 function HostedRowEditor({
   initialText,
   depth,
+  onProbe,
   onSubmit,
   onIndentDelta,
   onCancel,
 }: {
   initialText: string;
   depth: number;
+  onProbe?: (
+    text: string,
+    curDepth: number,
+    signal: AbortSignal,
+  ) => Promise<Omit<LiveRowProbeFeedback, "busy"> | null>;
   onSubmit: (text: string, finalDepth: number) => void;
   onIndentDelta: (nextDepth: number) => void;
   onCancel: () => void;
 }) {
   const [text, setText] = useState(initialText);
   const [curDepth, setCurDepth] = useState(depth);
+  const [feedback, setFeedback] = useState<LiveRowProbeFeedback>({ busy: false });
+  const onProbeRef = useRef(onProbe);
+  onProbeRef.current = onProbe;
 
   useEffect(() => {
     setCurDepth(depth);
   }, [depth]);
 
+  useEffect(() => {
+    const fn = onProbeRef.current;
+    if (!fn) return;
+    const trimmed = text.trim();
+    if (!trimmed) {
+      setFeedback({ busy: false });
+      return;
+    }
+    const ctrl = new AbortController();
+    setFeedback((prev) => ({ ...prev, busy: true }));
+    const timer = window.setTimeout(() => {
+      fn(trimmed, curDepth, ctrl.signal)
+        .then((res) => {
+          if (!ctrl.signal.aborted) {
+            setFeedback(res ? { busy: false, ...res } : { busy: false });
+          }
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) {
+            setFeedback({ busy: false });
+          }
+        });
+    }, 240);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [text, curDepth]);
+
+  const applyTryThis = (suggestion: string) => {
+    const cleanTac = suggestion.trim();
+    if (/\[[^\]]*\]\s*$/.test(text)) {
+      setText(text.replace(/\[([^\]:]+)(?::[^\]]*)?\]\s*$/, `[$1: ${cleanTac}]`));
+    } else {
+      setText(`${text.trim()} [Have: ${cleanTac}]`);
+    }
+  };
+
+  const applySymbol = (symName: string) => {
+    const next = text.replace(/(?:MathWars\.[A-Za-z0-9_']*|[A-Za-z0-9_']+)$/, symName);
+    setText(next === text ? `${text} ${symName}` : next);
+  };
+
+  const ceEntries = Object.entries(feedback.counterexample ?? {});
+  const firstGoal = feedback.goals?.[0];
+
   return (
     <div
-      className="hosted-fitch-editor"
+      className="hosted-fitch-editor-stack"
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
-      <input
-        className="hosted-fitch-input"
-        value={text}
-        autoFocus
-        placeholder="h1 : 0 <= (a - b)*(a - b) [Have: exact MathWars.int_sq_nonneg (a - b)]  (Tab indents bar)"
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Tab") {
-            e.preventDefault();
-            const nextD = Math.max(0, Math.min(5, curDepth + (e.shiftKey ? -1 : 1)));
-            setCurDepth(nextD);
-            onIndentDelta(nextD);
-          } else if (e.key === "Enter") {
-            e.preventDefault();
-            onSubmit(text, curDepth);
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            onCancel();
-          }
-        }}
-      />
-      <button
-        type="button"
-        className="quiet-action"
-        onClick={() => onSubmit(text, curDepth)}
-      >
-        ↵
-      </button>
-      <button type="button" className="quiet-action" onClick={onCancel}>
-        esc
-      </button>
+      <div className="hosted-fitch-editor">
+        <input
+          className="hosted-fitch-input"
+          value={text}
+          autoFocus
+          placeholder="h1 : 0 <= (a - b)*(a - b) [Have: exact MathWars.int_sq_nonneg (a - b)]  (Tab indents bar)"
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Tab") {
+              e.preventDefault();
+              const nextD = Math.max(0, Math.min(5, curDepth + (e.shiftKey ? -1 : 1)));
+              setCurDepth(nextD);
+              onIndentDelta(nextD);
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              onSubmit(text, curDepth);
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              onCancel();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="quiet-action"
+          onClick={() => onSubmit(text, curDepth)}
+        >
+          ↵
+        </button>
+        <button type="button" className="quiet-action" onClick={onCancel}>
+          esc
+        </button>
+      </div>
+      <div className="hosted-fitch-probe-bar">
+        {feedback.busy && <span className="probe-muted">checking…</span>}
+        {!feedback.busy && ceEntries.length > 0 && (
+          <span className="probe-err">
+            refuted at {ceEntries.map(([k, v]) => `${k}=${v}`).join(", ")}
+          </span>
+        )}
+        {!feedback.busy && ceEntries.length === 0 && feedback.diagnostic && (
+          <span className="probe-err">
+            {feedback.diagnostic.split("\n")[0]}
+          </span>
+        )}
+        {!feedback.busy &&
+          ceEntries.length === 0 &&
+          !feedback.diagnostic &&
+          feedback.lattice === "proved" && (
+            <span className="probe-ok">✓ verified</span>
+          )}
+        {!feedback.busy &&
+          ceEntries.length === 0 &&
+          !feedback.diagnostic &&
+          feedback.lattice === "contradiction" && (
+            <span className="probe-ok">⊥ contradiction reached</span>
+          )}
+        {firstGoal && !feedback.diagnostic && (
+          <span className="probe-muted">⊢ {firstGoal.target}</span>
+        )}
+        {feedback.tryThis?.slice(0, 1).map((tt, idx) => (
+          <button
+            key={idx}
+            type="button"
+            className="quiet-action probe-pill"
+            onClick={() => applyTryThis(tt)}
+          >
+            Try: {tt}
+          </button>
+        ))}
+        {feedback.symbols?.slice(0, 2).map((sym) => (
+          <button
+            key={sym.name}
+            type="button"
+            className="quiet-action probe-pill"
+            title={sym.signature}
+            onClick={() => applySymbol(sym.name)}
+          >
+            {sym.name}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -208,6 +330,12 @@ export interface FitchStageProps {
   probedWitness: { x: number; y: number };
   editingTarget: InlineRowEditTarget | null;
   onStartEditRow: (target: InlineRowEditTarget | null) => void;
+  onProbeEditRow?: (
+    target: InlineRowEditTarget,
+    rawText: string,
+    curDepth: number,
+    signal: AbortSignal,
+  ) => Promise<Omit<LiveRowProbeFeedback, "busy"> | null>;
   onCommitEditRow: (target: InlineRowEditTarget, rawText: string, finalDepth: number) => void;
   onTogglePlot: (cellIds: string[], nextVal: boolean) => void;
   onCommitCells: (nextCells: SheetCell[]) => void;
@@ -229,6 +357,7 @@ export function FitchStage({
   probedWitness,
   editingTarget,
   onStartEditRow,
+  onProbeEditRow,
   onCommitEditRow,
   onTogglePlot,
   onCommitCells,
@@ -277,8 +406,9 @@ export function FitchStage({
     const domainVars = cells.filter((c) => c.role === "domain");
     const visCount = cells.filter((c) => c.role !== "domain").length;
     const domH = domainVars.length > 0 ? 28 : 0;
-    const extraAppend = editingTarget?.mode === "append" ? 44 : 0;
-    return Math.max(150, domH + visCount * 46 + extraAppend + 32);
+    const extraEdit = editingTarget ? 26 : 0;
+    const extraAppend = editingTarget?.mode === "append" ? 66 : 0;
+    return Math.max(150, domH + visCount * 46 + extraEdit + extraAppend + 32);
   }, [cells, editingTarget]);
 
   const draggable: Draggable<FitchDragState> = useMemo(
@@ -419,8 +549,10 @@ export function FitchStage({
           const isLockedHeader =
             cell.depth === 0 && (cell.role === "domain" || cell.role === "hypothesis");
           const diagErr = diagByCell.get(cell.id) || cell.diagnostic || cell.scope_error;
-          const isErroneous = Boolean(diagErr) || cell.verification === "erroneous";
-          const hasCounterexample = cell.counterexample !== null && !isOpen;
+          const isErrorHole = Boolean(diagErr) || cell.hole_kind === "error_hole";
+          const isRefuted = cell.lattice === "refuted" && !isOpen;
+          const isProvedOrBot =
+            cell.lattice === "proved" || cell.lattice === "contradiction";
 
           const box = layoutMathBox(
             cell.math_json,
@@ -428,7 +560,7 @@ export function FitchStage({
             {
               cellId: cell.id,
               fontSize: FONT_SIZE,
-              inkColor: isErroneous || hasCounterexample ? pal.erroneous : pal.ink,
+              inkColor: isErrorHole || isRefuted ? pal.erroneous : pal.ink,
               mutedColor: pal.muted,
               linkWashColor: pal.linkWash,
               linkInkColor: pal.linkInk,
@@ -454,7 +586,7 @@ export function FitchStage({
           const asc = Math.max(17, box.asc);
           const desc = Math.max(9, box.desc);
           const baselineOffset = asc + 6;
-          const rowHeight = baselineOffset + desc + 10;
+          const rowHeight = isEditingThis ? 64 : baselineOffset + desc + 10;
           const rowBottom = rowTop + rowHeight;
 
           let curX = formulaX;
@@ -560,7 +692,7 @@ export function FitchStage({
                 stroke={pal.erroneous}
                 strokeWidth={1}
                 strokeDasharray="3 3"
-                opacity={isErroneous && !isEditingThis ? 1 : 0}
+                opacity={isErrorHole && !isEditingThis ? 1 : 0}
                 pointerEvents="none"
               />
 
@@ -597,13 +729,18 @@ export function FitchStage({
               {isEditingThis ? (
                 <foreignObject
                   x={formulaX - 4}
-                  y={3}
+                  y={2}
                   width={Math.max(240, stageWidth - formulaX - 8)}
-                  height={38}
+                  height={60}
                 >
                   <HostedRowEditor
                     initialText={editingTarget.initialText}
                     depth={editingTarget.depth}
+                    onProbe={
+                      onProbeEditRow
+                        ? (txt, dCur, sig) => onProbeEditRow(editingTarget, txt, dCur, sig)
+                        : undefined
+                    }
                     onIndentDelta={(nextDepth) =>
                       onStartEditRow({ ...editingTarget, depth: nextDepth })
                     }
@@ -638,16 +775,16 @@ export function FitchStage({
                       fontSize={isOpen ? 16 : 14.5}
                       fontFamily='"STIX Two Text", serif'
                       fill={
-                        isErroneous
+                        isErrorHole || isRefuted
                           ? pal.erroneous
                           : isOpen
                             ? pal.hole
-                            : cell.verification === "verified"
+                            : isProvedOrBot
                               ? pal.verified
                               : pal.muted
                       }
                     >
-                      {justText}
+                      {cell.lattice === "contradiction" && !isOpen ? `${justText} · ⊥` : justText}
                     </text>
                   </g>
                 </g>
@@ -671,13 +808,18 @@ export function FitchStage({
             <g id="row-append-draft" transform={translate(0, cursorY)}>
               <foreignObject
                 x={appendX - 4}
-                y={3}
+                y={2}
                 width={Math.max(240, stageWidth - appendX - 8)}
-                height={38}
+                height={60}
               >
                 <HostedRowEditor
                   initialText={editingTarget.initialText}
                   depth={editingTarget.depth}
+                  onProbe={
+                    onProbeEditRow
+                      ? (txt, dCur, sig) => onProbeEditRow(editingTarget, txt, dCur, sig)
+                      : undefined
+                  }
                   onIndentDelta={(nextDepth) =>
                     onStartEditRow({ ...editingTarget, depth: nextDepth })
                   }
@@ -689,7 +831,7 @@ export function FitchStage({
               </foreignObject>
             </g>,
           );
-          cursorY += 44;
+          cursorY += 64;
         }
 
         const barElements: Svgx[] = [];
@@ -760,6 +902,7 @@ export function FitchStage({
       probedWitness,
       editingTarget,
       onStartEditRow,
+      onProbeEditRow,
       onCommitEditRow,
       onTogglePlot,
       onCommitCells,

@@ -39,13 +39,41 @@ from .mathjson import (
 )
 
 CellRole = Literal["domain", "hypothesis", "let", "claim", "calc", "goal"]
-VerificationStatus = Literal["verified", "indeterminate", "erroneous"]
+HoleKind = Literal["empty_hole", "filled", "error_hole"]
+LatticeStatus = Literal["indeterminate", "proved", "refuted", "contradiction"]
 
-VERIFICATION_LABELS: dict[str, str] = {
-    "verified": "Verified",
+LATTICE_LABELS: dict[str, str] = {
     "indeterminate": "Indeterminate",
-    "erroneous": "Erroneous",
+    "proved": "Proved",
+    "refuted": "Refuted",
+    "contradiction": "Contradiction (⊥)",
 }
+
+
+def lattice_from_bits(proved_bit: bool, refuted_bit: bool) -> LatticeStatus:
+    """Product join-semilattice `(p, r) in 2 x 2` from decoupled proof (`p`) and refutation (`r`) passes."""
+    if proved_bit and refuted_bit:
+        return "contradiction"
+    if proved_bit:
+        return "proved"
+    if refuted_bit:
+        return "refuted"
+    return "indeterminate"
+
+
+def lattice_to_bits(status: LatticeStatus) -> tuple[bool, bool]:
+    return (
+        status in ("proved", "contradiction"),
+        status in ("refuted", "contradiction"),
+    )
+
+
+def lattice_join(a: LatticeStatus, b: LatticeStatus) -> LatticeStatus:
+    """Monotone CvRDT join `(p1, r1) ⊔ (p2, r2) = (p1 ∨ p2, r1 ∨ r2)`."""
+    pa, ra = lattice_to_bits(a)
+    pb, rb = lattice_to_bits(b)
+    return lattice_from_bits(pa or pb, ra or rb)
+
 
 ROW_PLOT_PALETTE: tuple[str, ...] = (
     "#2563eb",
@@ -182,13 +210,19 @@ class Cell:
     domain: DomainSpec | None = None
     math_json: MathJson = "Nothing"
     latex: str = ""
-    verification: VerificationStatus = "indeterminate"
+    hole_kind: HoleKind = "empty_hole"
+    proved_bit: bool = False
+    refuted_bit: bool = False
     witness: dict[str, str] | None = None
     counterexample: dict[str, str] | None = None
     vacuous_hypotheses: bool = False
     scope_error: str = ""
     diagnostic: str = ""
     reflection_note: str = ""
+
+    @property
+    def lattice(self) -> LatticeStatus:
+        return lattice_from_bits(self.proved_bit, self.refuted_bit)
 
     def refresh_projections(self) -> None:
         if self.role == "domain" and self.domain is not None:
@@ -224,6 +258,7 @@ class Cell:
 
     def to_dict(self) -> dict[str, Any]:
         self.refresh_projections()
+        lat = self.lattice
         return {
             "id": self.id,
             "depth": self.depth,
@@ -238,8 +273,11 @@ class Cell:
             "plotted": self.plotted,
             "plot_color": self.plot_color,
             "domain": self.domain.to_dict() if self.domain else None,
-            "verification": self.verification,
-            "verification_label": VERIFICATION_LABELS.get(self.verification, "Indeterminate"),
+            "hole_kind": self.hole_kind,
+            "lattice": lat,
+            "lattice_label": LATTICE_LABELS[lat],
+            "proved_bit": self.proved_bit,
+            "refuted_bit": self.refuted_bit,
             "witness": self.witness,
             "counterexample": self.counterexample,
             "vacuous_hypotheses": self.vacuous_hypotheses,
@@ -251,28 +289,41 @@ class Cell:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Cell:
         dom = DomainSpec.from_dict(data["domain"]) if isinstance(data.get("domain"), dict) else None
-        raw_ver = data.get("verification")
-        if raw_ver not in ("verified", "indeterminate", "erroneous"):
-            legacy_status = str(data.get("status") or data.get("val4") or "")
-            if legacy_status in ("proved", "T"):
-                raw_ver = "verified"
-            else:
-                raw_ver = "indeterminate"
+        role = data.get("role") or "claim"
+        rule = str(data.get("rule") or "Have")
+        tactic = str(data.get("tactic") or "")
         witness_raw = data.get("witness") if isinstance(data.get("witness"), dict) else data.get("w_pos")
         ce_raw = data.get("counterexample") if isinstance(data.get("counterexample"), dict) else data.get("w_neg")
+
+        if "proved_bit" in data or "refuted_bit" in data:
+            p_bit = bool(data.get("proved_bit", False))
+            r_bit = bool(data.get("refuted_bit", False))
+        elif data.get("lattice") in ("indeterminate", "proved", "refuted", "contradiction"):
+            p_bit, r_bit = lattice_to_bits(data["lattice"])
+        else:
+            legacy = str(data.get("verification") or data.get("status") or data.get("val4") or "")
+            p_bit = legacy in ("verified", "proved", "T")
+            r_bit = isinstance(ce_raw, dict) or legacy in ("refuted", "F")
+
+        raw_hk = data.get("hole_kind")
+        if raw_hk not in ("empty_hole", "filled", "error_hole"):
+            raw_hk = "empty_hole" if _is_open_hole_fields(role, rule, tactic) else "filled"
+
         c = cls(
             id=str(data.get("id") or "c0"),
             depth=max(0, int(data.get("depth", 0))),
-            role=data.get("role") or "claim",
+            role=role,
             label=str(data.get("label") or ""),
             formula=str(data.get("formula") or ""),
-            rule=str(data.get("rule") or "Have"),
+            rule=rule,
             refs=[str(r) for r in (data.get("refs") or ())],
-            tactic=str(data.get("tactic") or ""),
+            tactic=tactic,
             plotted=bool(data.get("plotted", False)),
             plot_color=str(data.get("plot_color") or ""),
             domain=dom,
-            verification=raw_ver,
+            hole_kind=raw_hk,
+            proved_bit=p_bit,
+            refuted_bit=r_bit,
             witness=dict(witness_raw) if isinstance(witness_raw, dict) else None,
             counterexample=dict(ce_raw) if isinstance(ce_raw, dict) else None,
             vacuous_hypotheses=bool(data.get("vacuous_hypotheses", False)),
@@ -313,7 +364,8 @@ class Sheet:
             "fitch_text": format_homoiconic_fitch(self),
             "plot_specs": extract_plot_specs(self),
             "rules": extract_active_rules(self),
-            "verification_summary": summarize_verification(self),
+            "lattice_summary": summarize_lattice(self),
+            "hole_summary": summarize_holes(self),
             "counterexample_count": sum(
                 1 for c in self.cells if c.role in ("claim", "calc", "goal") and c.counterexample is not None
             ),
@@ -388,7 +440,8 @@ def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
                     label=nm,
                     rule="Flagged",
                     domain=DomainSpec(var=nm, sort=sort_name, lo=lo, hi=hi, num_items=n_items),
-                    verification="verified",
+                    hole_kind="filled",
+                    proved_bit=True,
                 )
                 c.refresh_projections()
                 cells.append(c)
@@ -403,7 +456,8 @@ def _extract_domains_and_hypotheses(signature: str) -> tuple[list[Cell], str]:
                     formula=typ,
                     rule="Hypothesis",
                     plotted=True,
-                    verification="verified",
+                    hole_kind="filled",
+                    proved_bit=True,
                 )
                 c.refresh_projections()
                 cells.append(c)
@@ -449,7 +503,8 @@ def fitch_scope_to_sheet(
                 rule="Hypothesis",
                 tactic=a.tactic,
                 plotted=True,
-                verification="verified",
+                hole_kind="filled",
+                proved_bit=True,
             )
             c.refresh_projections()
             out.append(c)
@@ -472,7 +527,7 @@ def fitch_scope_to_sheet(
                     refs=list(item.refs),
                     tactic=item.tactic,
                     plotted=(role == "goal"),
-                    verification="indeterminate",
+                    hole_kind="empty_hole" if _is_open_hole_fields(role, rule, item.tactic) else "filled",
                 )
                 c.refresh_projections()
                 out.append(c)
@@ -487,7 +542,7 @@ def fitch_scope_to_sheet(
             rule="?",
             tactic="sorry",
             plotted=True,
-            verification="indeterminate",
+            hole_kind="empty_hole",
         )
         goal_cell.refresh_projections()
         out.append(goal_cell)
@@ -686,7 +741,8 @@ def parse_homoiconic_fitch(
                     hi=hi_i,
                     num_items=min(25, max(2, hi_i - lo_i + 1)),
                 ),
-                verification="verified",
+                hole_kind="filled",
+                proved_bit=True,
             )
             c.refresh_projections()
             cells.append(c)
@@ -786,7 +842,8 @@ def pass_scope_visibility(sheet: Sheet) -> None:
                     f"is closed at row {idx + 1}."
                 )
         if cell.scope_error:
-            cell.verification = "erroneous"
+            cell.hole_kind = "error_hole"
+            cell.proved_bit = False
         if cell.label:
             label_to_idx[cell.label] = idx
         id_to_idx[cell.id] = idx
@@ -852,23 +909,27 @@ def _unwrap_quantified_probe(mj: MathJson) -> tuple[MathJson, dict[str, list[Fra
 
 
 def pass_domain_witnesses(sheet: Sheet) -> None:
-    """Evaluate claims/goals over active scope domains in exact rational/Boolean arithmetic."""
+    """Pass 2 (Semantic Refutation Pass): sets `refuted_bit` (`r`) and witnesses from exact domain evaluation."""
     for idx, cell in enumerate(sheet.cells):
         cell.refresh_projections()
         cell.vacuous_hypotheses = False
 
         if cell.role in ("domain", "hypothesis", "let"):
-            cell.verification = "erroneous" if (cell.scope_error or cell.diagnostic) else "verified"
+            cell.hole_kind = "error_hole" if (cell.scope_error or cell.diagnostic) else "filled"
+            cell.proved_bit = cell.hole_kind == "filled"
+            cell.refuted_bit = False
             cell.witness = None
             cell.counterexample = None
             continue
 
         if cell.scope_error or cell.diagnostic:
-            cell.verification = "erroneous"
+            cell.hole_kind = "error_hole"
+            cell.proved_bit = False
         elif _is_open_hole_fields(cell.role, cell.rule, cell.tactic):
-            cell.verification = "indeterminate"
-        elif cell.verification not in ("verified", "erroneous"):
-            cell.verification = "indeterminate"
+            cell.hole_kind = "empty_hole"
+            cell.proved_bit = False
+        else:
+            cell.hole_kind = "filled"
 
         active = _active_enclosing_cells(sheet.cells, idx)
         domains: dict[str, list[Fraction | bool]] = {}
@@ -904,6 +965,7 @@ def pass_domain_witnesses(sheet: Sheet) -> None:
         if any(s not in var_names and s not in let_names for s in collect_free_symbols(probe_mj)):
             cell.witness = None
             cell.counterexample = None
+            cell.refuted_bit = False
             continue
 
         grids = [domains[v][:12] for v in var_names] if var_names else [[]]
@@ -939,7 +1001,6 @@ def pass_domain_witnesses(sheet: Sheet) -> None:
 
             witness_dict = {k: _fmt_frac(env[k]) for k in var_names}
             if neg_universal:
-                # For `¬(∀ x, body(x))`, a point where `body(x)` is False witnesses `∃ x, ¬body(x)`!
                 if (not val) and w_pos is None:
                     w_pos = witness_dict
                     break
@@ -954,13 +1015,22 @@ def pass_domain_witnesses(sheet: Sheet) -> None:
         if untestable:
             cell.witness = None
             cell.counterexample = None
+            cell.refuted_bit = False
         elif neg_universal:
             cell.witness = w_pos
             cell.counterexample = None
+            cell.refuted_bit = False
         else:
             cell.witness = w_pos
             cell.counterexample = w_neg
             cell.vacuous_hypotheses = bool(hyp_exprs and not any_gamma_sat)
+            # Negative bit `r = 1` iff an exact counterexample exists in S_Gamma \ S_phi, OR inside an inconsistent subordinate scope (`S_Gamma = empty` -> `contradiction` when `p = 1`)
+            is_false_const = unwrap_mathjson(cell.math_json)[0] == "False"
+            cell.refuted_bit = (
+                (w_neg is not None)
+                or cell.vacuous_hypotheses
+                or (cell.depth >= 1 and is_false_const and cell.proved_bit)
+            )
 
 
 def extract_active_rules(sheet: Sheet) -> list[dict[str, Any]]:
@@ -1069,11 +1139,20 @@ def extract_plot_specs(sheet: Sheet) -> dict[str, Any]:
     }
 
 
-def summarize_verification(sheet: Sheet) -> dict[str, int]:
-    counts = {"verified": 0, "indeterminate": 0, "erroneous": 0}
+def summarize_lattice(sheet: Sheet) -> dict[str, int]:
+    counts = {"indeterminate": 0, "proved": 0, "refuted": 0, "contradiction": 0}
     for c in sheet.cells:
         if c.role in ("claim", "calc", "goal"):
-            counts[c.verification] = counts.get(c.verification, 0) + 1
+            lat = c.lattice
+            counts[lat] = counts.get(lat, 0) + 1
+    return counts
+
+
+def summarize_holes(sheet: Sheet) -> dict[str, int]:
+    counts = {"empty_hole": 0, "filled": 0, "error_hole": 0}
+    for c in sheet.cells:
+        if c.role in ("claim", "calc", "goal"):
+            counts[c.hole_kind] = counts.get(c.hole_kind, 0) + 1
     return counts
 
 
@@ -1131,7 +1210,7 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
     next_cells = [Cell.from_dict(c.to_dict()) for c in sheet.cells]
     for c in next_cells:
         if c.role in ("claim", "calc", "goal"):
-            c.verification = "indeterminate"
+            c.proved_bit = False
         c.diagnostic = ""
         c.reflection_note = ""
 
@@ -1237,7 +1316,8 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
             formula=hyp_formula,
             rule="Hypothesis",
             plotted=True,
-            verification="verified",
+            hole_kind="filled",
+            proved_bit=True,
         )
         step = Cell(
             id=f"c{idx_base + 1}",
@@ -1247,7 +1327,7 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
             rule="?",
             tactic="sorry",
             plotted=True,
-            verification="indeterminate",
+            hole_kind="empty_hole",
         )
         next_sheet.cells.extend([hyp, step])
 
@@ -1280,7 +1360,8 @@ def reduce_sheet(sheet: Sheet, raw_op: str | list[Any]) -> Sheet:
                 label=vname,
                 rule="Flagged",
                 domain=DomainSpec(var=vname, sort=sort_s, lo=lo_i, hi=hi_i, num_items=n_i),
-                verification="verified",
+                hole_kind="filled",
+                proved_bit=True,
             )
             dc.refresh_projections()
             next_sheet.cells.insert(0, dc)
@@ -1355,20 +1436,31 @@ def mark_sheet_kernel_verified(
     error_messages: dict[str, str] | None = None,
     full_verified: bool = False,
 ) -> None:
-    """Update Hazel 3-state verification (`verified` | `indeterminate` | `erroneous`) from Lean 4 results."""
+    """Pass 3 (Syntactic Lean Kernel Pass): sets `proved_bit` (`p`) and orthogonal `hole_kind` / `diagnostic`."""
     errs = error_fitch_ids or set()
     msgs = error_messages or {}
     for c in sheet.cells:
         if c.id in msgs:
             c.diagnostic = msgs[c.id]
         if c.role in ("domain", "hypothesis", "let"):
-            c.verification = "erroneous" if (c.id in errs or c.scope_error) else "verified"
+            is_err = (c.id in errs) or bool(c.scope_error)
+            c.hole_kind = "error_hole" if is_err else "filled"
+            c.proved_bit = not is_err
             continue
         if c.id in errs or c.scope_error:
-            c.verification = "erroneous"
+            c.hole_kind = "error_hole"
+            c.proved_bit = False
+        elif _is_open_hole_fields(c.role, c.rule, c.tactic):
+            c.hole_kind = "empty_hole"
+            c.proved_bit = False
         elif full_verified:
-            c.verification = "verified"
-        elif not _is_open_hole_fields(c.role, c.rule, c.tactic):
-            c.verification = "verified"
+            c.hole_kind = "filled"
+            c.proved_bit = True
+            # Deriving `⊥` (`False`) inside a subordinate `¬I` / `by_contra` bar reaches `(1, 1) = contradiction`!
+            if c.depth >= 1 and unwrap_mathjson(c.math_json)[0] == "False":
+                c.refuted_bit = True
         else:
-            c.verification = "indeterminate"
+            c.hole_kind = "filled"
+            c.proved_bit = True
+            if c.depth >= 1 and unwrap_mathjson(c.math_json)[0] == "False":
+                c.refuted_bit = True

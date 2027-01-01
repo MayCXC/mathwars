@@ -234,7 +234,7 @@ def render_mcp_prompt(
         node = store.ensure_root_proof_node(seq)
     sheet = node["sheet"]
     fitch_txt = sheet.get("fitch_text", "")
-    ver_sum = sheet.get("verification_summary", {})
+    lat_sum = sheet.get("lattice_summary", {})
     lean_body = node.get("lean_body", "")
 
     if prompt_name == "fitch_guided_derivation":
@@ -247,8 +247,8 @@ def render_mcp_prompt(
         )
     if prompt_name == "countermodel_witness_audit":
         return (
-            f"Audit Sequent `{seq['title']}` (`{seq['theorem_signature']}`) for domain counterexamples "
-            f"(current verification summary: {ver_sum}).\n"
+            f"Audit Sequent `{seq['title']}` (`{seq['theorem_signature']}`) across the (p, r) lattice "
+            f"(current summary: {lat_sum}).\n"
             f"Sheet:\n```\n{fitch_txt}\n```\n"
             "Use `explore_algebra` to test candidate inequalities for exact rational counterexamples, "
             "explain whether `@negate`, opening a `¬I` subordinate proof, or strengthening an enclosing hypothesis applies, "
@@ -319,12 +319,13 @@ def execute_dag_step(
                 ver = strict_ver
                 full_ver = True
                 err_msgs = {}
-        mark_sheet_kernel_verified(
-            child_sheet,
-            error_fitch_ids=set(err_msgs.keys()),
-            error_messages=err_msgs,
-            full_verified=full_ver,
-        )
+        if ver.kernel_available or err_msgs:
+            mark_sheet_kernel_verified(
+                child_sheet,
+                error_fitch_ids=set(err_msgs.keys()),
+                error_messages=err_msgs,
+                full_verified=full_ver,
+            )
         ver_dict = ver.to_dict()
 
     return store.upsert_proof_node(
@@ -363,7 +364,7 @@ def execute_agent_tool(
         compact = {
             "expression": res["expression"],
             "math_json": res["math_json"],
-            "verification": res["verification"],
+            "lattice": res["lattice"],
             "witness": res["witness"],
             "counterexample_witness": res["counterexample_witness"],
             "pods": [{"title": p["title"], "text": p["text"], "math_json": p["math_json"]} for p in res["pods"]],
@@ -387,7 +388,7 @@ def execute_agent_tool(
         return {
             "state_id": node["state_id"],
             "lean_body": node["lean_body"],
-            "verification_summary": node["sheet"]["verification_summary"],
+            "lattice_summary": node["sheet"]["lattice_summary"],
             "reflection_log": node["sheet"].get("reflection_log", ""),
             "verification": node.get("verification"),
         }, node["state_id"]

@@ -507,17 +507,26 @@ export function makeSyntheticCell(partial: {
   refs?: string[];
   tactic?: string;
   plotted?: boolean;
-  verification?: SheetCell["verification"];
+  lattice?: SheetCell["lattice"];
   emergeFromId?: string;
 }): SheetCell {
   const formula = partial.formula ?? mathJsonToFormula(partial.mathJson);
-  const ver =
-    partial.verification ??
-    (partial.role === "hypothesis" || partial.role === "let"
-      ? "verified"
-      : partial.rule === "?"
-        ? "indeterminate"
-        : "indeterminate");
+  const isHole = partial.rule === "?";
+  const provedBit =
+    partial.lattice === "proved" ||
+    partial.lattice === "contradiction" ||
+    partial.role === "hypothesis" ||
+    partial.role === "let";
+  const refutedBit =
+    partial.lattice === "refuted" || partial.lattice === "contradiction";
+  const lat: SheetCell["lattice"] =
+    provedBit && refutedBit
+      ? "contradiction"
+      : provedBit
+        ? "proved"
+        : refutedBit
+          ? "refuted"
+          : "indeterminate";
   return {
     id: partial.id,
     depth: partial.depth,
@@ -532,8 +541,18 @@ export function makeSyntheticCell(partial: {
     plotted: partial.plotted ?? false,
     plot_color: "",
     domain: null,
-    verification: ver,
-    verification_label: ver === "verified" ? "Verified" : "Indeterminate",
+    hole_kind: isHole ? "empty_hole" : "filled",
+    lattice: lat,
+    lattice_label:
+      lat === "proved"
+        ? "Proved"
+        : lat === "refuted"
+          ? "Refuted"
+          : lat === "contradiction"
+            ? "Contradiction (⊥)"
+            : "Indeterminate",
+    proved_bit: provedBit,
+    refuted_bit: refutedBit,
     witness: null,
     counterexample: null,
     vacuous_hypotheses: false,
@@ -570,7 +589,7 @@ export function computeRootConnectiveAction(
         mathJson: u[1],
         rule: "Hypothesis",
         plotted: true,
-        verification: "verified",
+        lattice: "proved",
         emergeFromId: `row-${cell.id}`,
       });
       const subGoal = makeSyntheticCell({
@@ -601,7 +620,7 @@ export function computeRootConnectiveAction(
         mathJson: u[1],
         rule: "Hypothesis",
         plotted: true,
-        verification: "verified",
+        lattice: "proved",
         emergeFromId: `row-${cell.id}`,
       });
       const subGoal = makeSyntheticCell({

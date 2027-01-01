@@ -185,6 +185,10 @@ class MathWarsStore:
             data = json.loads(row["payload_json"]) if row else None
         if data is None:
             return None
+        if isinstance(data.get("starter_sheet"), dict) and "lattice_summary" not in data["starter_sheet"]:
+            from .sheet import Sheet
+
+            data = {**data, "starter_sheet": Sheet.from_dict(data["starter_sheet"]).to_dict()}
         if solver_id:
             data["solved"] = sequent_id in set(self.get_solver(solver_id)["solved_sequents"])
         root_node = self.ensure_root_proof_node(data)
@@ -236,7 +240,7 @@ class MathWarsStore:
 
     def _normalize_loaded_node(self, payload: dict[str, Any]) -> dict[str, Any]:
         sheet_raw = payload.get("sheet")
-        if isinstance(sheet_raw, dict) and "verification_summary" not in sheet_raw:
+        if isinstance(sheet_raw, dict) and "lattice_summary" not in sheet_raw:
             from .sheet import Sheet
 
             payload = {**payload, "sheet": Sheet.from_dict(sheet_raw).to_dict()}
@@ -782,7 +786,8 @@ class MathWarsStore:
                 )
                 for c in sheet_obj.cells:
                     if c.role in ("claim", "calc", "goal"):
-                        c.verification = "verified"
+                        c.hole_kind = "filled"
+                        c.proved_bit = True
                 vec, src = embed_fn(
                     lean_body=seed.lean_body,
                     fitch_summary=seed.commentary,

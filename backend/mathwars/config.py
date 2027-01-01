@@ -29,13 +29,12 @@ class Settings(BaseSettings):
     embedding_dim: int = 768
 
     lean_env: Path = _REPO_ROOT / "lean_env"
-    lean_timeout_s: float = 25.0
-    use_bwrap: bool = True
+    lean_timeout_s: float = 15.0
 
     storage: Literal["sqlite", "firestore"] = "sqlite"
     sqlite_path: Path = _REPO_ROOT / ".local_mathwars.db"
     firestore_prefix: str = "mathwars_"
 
     session_secret: str = Field(default_factory=lambda: secrets.token_hex(32))
-    rate_limit_rpm: int = 60
+    rate_limit_rpm: int = 120
     frontend_dist: Path = _REPO_ROOT / "frontend" / "dist"
