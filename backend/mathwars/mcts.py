@@ -13,8 +13,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from dataclasses import replace
 from typing import Any
 
+from .mathjson import unwrap_mathjson
 from .sheet import (
     Sheet,
     mark_sheet_kernel_verified,
@@ -44,12 +46,19 @@ def puct_score(
     return q + u
 
 
+def _node_is_cleanly_verified(node: dict[str, Any]) -> bool:
+    if not (node.get("verification") or {}).get("verified"):
+        return False
+    cells = (node.get("sheet") or {}).get("cells") or ()
+    return not any(c.get("hole_kind") in ("empty_hole", "error_hole") for c in cells)
+
+
 def select_best_leaf(nodes: dict[str, dict[str, Any]], root_id: str) -> dict[str, Any]:
     """Walk the Proof-DAG from `root_id` via PUCT until reaching an expandable node."""
     cur = nodes[root_id]
     visited: set[str] = {root_id}
     while True:
-        if (cur.get("verification") or {}).get("verified"):
+        if _node_is_cleanly_verified(cur):
             return cur
         child_ids = [cid for cid in (cur.get("children_ids") or ()) if cid in nodes and cid not in visited]
         if not child_ids:
@@ -68,52 +77,35 @@ def select_best_leaf(nodes: dict[str, dict[str, Any]], root_id: str) -> dict[str
         cur = nodes[best_cid]
 
 
+def _structural_intro_candidate(sheet: Sheet) -> tuple[list[Any], float] | None:
+    """If the active open hole has an `Implies` or `Not` head, propose opening its Fitch subordinate bar (`@intro`)."""
+    open_goal = next((c for c in reversed(sheet.cells) if c.role == "goal" and c.hole_kind == "empty_hole"), None)
+    if open_goal is None:
+        return None
+    core_u, _ = unwrap_mathjson(open_goal.math_json)
+    if isinstance(core_u, list) and core_u and str(core_u[0]) in ("Implies", "Not"):
+        return (["@intro", open_goal.id], 0.94)
+    return None
+
+
 def default_offline_candidate_ops(sheet: Sheet) -> list[tuple[list[Any], float]]:
     """Deterministic structural & algebraic candidate ops when Gemini is offline."""
     ops: list[tuple[list[Any], float]] = []
+    intro_cand = _structural_intro_candidate(sheet)
+    if intro_cand is not None:
+        ops.append(intro_cand)
     for c in sheet.cells:
         if c.counterexample is not None and c.witness is None:
             ops.append((["@negate", c.id], 0.85))
-    open_goal = next((c for c in reversed(sheet.cells) if c.role == "goal" and c.rule == "?"), None)
+    open_goal = next((c for c in reversed(sheet.cells) if c.role == "goal" and c.hole_kind == "empty_hole"), None)
     if open_goal is not None:
         for rule_name, tac, prio in (
-            ("Omega", "omega", 0.65),
+            ("Grind", "first | omega | grind", 0.65),
             ("Decide", "decide", 0.45),
             ("Assumption", "assumption", 0.40),
         ):
             ops.append((["@edit", open_goal.id, {"rule": rule_name, "tactic": tac}], prio))
         return ops[:4]
-    ops.extend(
-        [
-            (
-                [
-                    "@add",
-                    {"depth": 0, "role": "goal", "formula": sheet.goal_formula, "rule": "Omega", "tactic": "omega"},
-                ],
-                0.65,
-            ),
-            (
-                [
-                    "@add",
-                    {"depth": 0, "role": "goal", "formula": sheet.goal_formula, "rule": "Decide", "tactic": "decide"},
-                ],
-                0.45,
-            ),
-            (
-                [
-                    "@add",
-                    {
-                        "depth": 0,
-                        "role": "goal",
-                        "formula": sheet.goal_formula,
-                        "rule": "Assumption",
-                        "tactic": "assumption",
-                    },
-                ],
-                0.40,
-            ),
-        ]
-    )
     return ops[:4]
 
 
@@ -152,7 +144,7 @@ def run_mcts_search(
             break
 
         leaf = select_best_leaf(nodes, root_state_id)
-        if (leaf.get("verification") or {}).get("verified"):
+        if _node_is_cleanly_verified(leaf):
             winning_state_id = leaf["state_id"]
             store.backprop_proof_node(leaf["state_id"], value=1.0)
             break
@@ -162,6 +154,9 @@ def run_mcts_search(
         parent_handle = get_handle(leaf["state_id"])
 
         candidates: list[tuple[list[Any], float]] = []
+        intro_cand = _structural_intro_candidate(sheet)
+        if intro_cand is not None:
+            candidates.append(intro_cand)
         if gemini is not None and gemini.configured:
             try:
                 proposals = gemini.propose_mcts_ops(
@@ -171,9 +166,13 @@ def run_mcts_search(
                     k=3,
                 )
                 for p in proposals:
-                    candidates.append((parse_level2_op(p["op"]), float(p.get("prior", 0.5))))
+                    parsed_op = parse_level2_op(p["op"])
+                    # Filter out term-mode lambda shortcuts on `Implies`/`Not` goals so Fitch bars unfold structurally
+                    if intro_cand is not None and any("fun " in str(part) for part in parsed_op):
+                        continue
+                    candidates.append((parsed_op, float(p.get("prior", 0.5))))
             except Exception:
-                candidates = default_offline_candidate_ops(sheet)
+                candidates.extend(default_offline_candidate_ops(sheet))
         else:
             candidates = default_offline_candidate_ops(sheet)
 
@@ -253,6 +252,9 @@ def run_mcts_search(
                 if probe_ver.beam_handle:
                     put_handle(child_id, probe_ver.beam_handle)
                 ver = probe_ver
+
+            if has_open_holes or has_probe_error:
+                ver = replace(ver, verified=False)
 
             err_msgs = {
                 d.fitch_line_id: d.message for d in ver.diagnostics if d.severity == "error" and d.fitch_line_id

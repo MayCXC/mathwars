@@ -449,7 +449,7 @@ def create_app(
         if seq is None:
             raise HTTPException(status_code=404, detail=f"Unknown sequent {req.sequent_id!r}")
         rid = req.root_state_id or seq["root_state_id"]
-        return run_mcts_search(
+        res = run_mcts_search(
             sequent=seq,
             root_state_id=rid,
             store=mw_store,
@@ -457,6 +457,43 @@ def create_app(
             gemini=mw_gemini,
             rollouts=req.rollouts,
         )
+        win_id = res.get("winning_state_id")
+        if win_id:
+            win_node = mw_store.get_proof_node(str(win_id))
+            if win_node and (win_node.get("verification") or {}).get("verified"):
+                win_cells = (win_node.get("sheet") or {}).get("cells") or ()
+                if not any(c.get("hole_kind") in ("empty_hole", "error_hole") for c in win_cells):
+                    body = str(win_node.get("lean_body") or "")
+                    sheet_obj = Sheet.from_dict(win_node["sheet"])
+                    scope_obj = sheet_to_fitch_scope(sheet_obj)
+                    axioms = list((win_node.get("verification") or {}).get("axioms") or ())
+                    metrics = compute_proof_metrics(body, scope_obj, axioms)
+                    rubric = mw_gemini.score_proof_rubric(
+                        theorem_signature=seq["theorem_signature"],
+                        lean_body=body,
+                    )
+                    emb, emb_src = mw_gemini.embed_proof_style(
+                        lean_body=body,
+                        fitch_summary=scope_obj.title,
+                        rubric=rubric,
+                        channel="web",
+                    )
+                    mw_store.record_verified_submission(
+                        sequent_id=req.sequent_id,
+                        theorem_signature=seq["theorem_signature"],
+                        solver_id=sid,
+                        author_label="",
+                        lean_body=body,
+                        sheet_dict=win_node["sheet"],
+                        fitch_tree=scope_obj.to_dict(),
+                        metrics=metrics,
+                        embedding=emb,
+                        embedding_source=emb_src,
+                        rubric=rubric,
+                        commentary="",
+                        channel="web",
+                    )
+        return res
 
     # --- Homoiconic Sheet <-> Fitch Text <-> Lean 4 Sync ---
 

@@ -1022,7 +1022,10 @@ def _unwrap_quantified_probe(mj: MathJson) -> tuple[MathJson, dict[str, list[Fra
                         hi=8 if s_name == "NaturalNumbers" else 4,
                         num_items=9,
                     )
-                    extra[v] = list(spec.sample_fractions())
+                    samples = list(spec.sample_fractions())
+                    if s_name == "NaturalNumbers" and Fraction(40) not in samples:
+                        samples.append(Fraction(40))
+                    extra[v] = samples
 
         if isinstance(binder_node, list) and binder_node and binder_node[0] == "Tuple":
             for item in binder_node[1:]:
@@ -1477,7 +1480,34 @@ def reduce_sheet(sheet: Sheet, raw_op: list[Any] | str) -> Sheet:
         new_id = str(payload.get("id") or f"c{len(next_sheet.cells) + 1}")
         cell = Cell.from_dict({"id": new_id, "plotted": bool(payload.get("plotted", True)), **payload})
         insert_after = payload.get("after_id")
-        if insert_after:
+        # Hole-targeted discharge: filling a `goal` or proving the exact open `goal` formula fills that hole in-place
+        open_goal_match = next(
+            (
+                g
+                for g in reversed(next_sheet.cells)
+                if g.role == "goal"
+                and _is_open_hole_fields(g.role, g.rule, g.tactic)
+                and (
+                    cell.role == "goal"
+                    or (
+                        not _is_open_hole_fields(cell.role, cell.rule, cell.tactic)
+                        and g.depth == cell.depth
+                        and g.math_json != "Nothing"
+                        and g.math_json == cell.math_json
+                    )
+                )
+            ),
+            None,
+        )
+        if open_goal_match is not None and not insert_after:
+            open_goal_match.rule = cell.rule
+            open_goal_match.tactic = cell.tactic
+            if cell.refs:
+                open_goal_match.refs = list(cell.refs)
+            if cell.label and not open_goal_match.label:
+                open_goal_match.label = cell.label
+            open_goal_match.refresh_projections()
+        elif insert_after:
             resolved_after = _resolve_cell_id(next_sheet.cells, str(insert_after))
             pos = next(
                 (i + 1 for i, x in enumerate(next_sheet.cells) if x.id == resolved_after),
@@ -1544,6 +1574,81 @@ def reduce_sheet(sheet: Sheet, raw_op: list[Any] | str) -> Sheet:
             ):
                 c.depth = max(0, min(6, c.depth + delta))
                 break
+
+    elif tag == "@intro":
+        target_sel = str(op[1]) if len(op) > 1 else "goal"
+        resolved_id = _resolve_cell_id(next_sheet.cells, target_sel)
+        hyp_label = str(op[2]).strip() if len(op) > 2 and str(op[2]).strip() else ""
+        for idx, c in enumerate(next_sheet.cells):
+            if resolved_id is None or c.id != resolved_id:
+                continue
+            core_u, _ = unwrap_mathjson(c.math_json)
+            if not isinstance(core_u, list) or not core_u:
+                break
+            head = str(core_u[0])
+            sub_d = c.depth + 1
+            used_labels = {x.label for x in next_sheet.cells if x.label}
+            if not hyp_label or hyp_label in used_labels:
+                n_lbl = sum(1 for x in next_sheet.cells if x.role != "domain")
+                while f"h{n_lbl}" in used_labels:
+                    n_lbl += 1
+                hyp_label = f"h{n_lbl}"
+            if head == "Implies" and len(core_u) == 3:
+                ant_s = mathjson_to_lean(core_u[1])
+                con_s = mathjson_to_lean(core_u[2])
+                hyp_cell = Cell(
+                    id=f"h_{c.id}_{len(next_sheet.cells)}",
+                    depth=sub_d,
+                    role="hypothesis",
+                    label=hyp_label,
+                    formula=ant_s,
+                    rule="Hypothesis",
+                    plotted=True,
+                    hole_kind="filled",
+                    proved_bit=True,
+                )
+                hyp_cell.refresh_projections()
+                goal_cell = Cell(
+                    id=f"g_{c.id}_{len(next_sheet.cells)}",
+                    depth=sub_d,
+                    role="goal",
+                    formula=con_s,
+                    rule="?",
+                    tactic="sorry",
+                    plotted=True,
+                    hole_kind="empty_hole",
+                )
+                goal_cell.refresh_projections()
+                next_sheet.cells[idx : idx + 1] = [hyp_cell, goal_cell]
+            elif head == "Not" and len(core_u) == 2:
+                inner_u, _ = unwrap_mathjson(core_u[1])
+                is_quant = isinstance(inner_u, list) and inner_u and str(inner_u[0]) in ("ForAll", "Exists")
+                ant_s = mathjson_to_lean(core_u[1])
+                hyp_cell = Cell(
+                    id=f"h_{c.id}_{len(next_sheet.cells)}",
+                    depth=sub_d,
+                    role="hypothesis",
+                    label=hyp_label,
+                    formula=ant_s,
+                    rule="ByContra" if is_quant else "Hypothesis",
+                    plotted=True,
+                    hole_kind="filled",
+                    proved_bit=True,
+                )
+                hyp_cell.refresh_projections()
+                goal_cell = Cell(
+                    id=f"g_{c.id}_{len(next_sheet.cells)}",
+                    depth=sub_d,
+                    role="goal",
+                    formula="False",
+                    rule="?",
+                    tactic="sorry",
+                    plotted=True,
+                    hole_kind="empty_hole",
+                )
+                goal_cell.refresh_projections()
+                next_sheet.cells[idx : idx + 1] = [hyp_cell, goal_cell]
+            break
 
     elif tag == "@subproof":
         hyp_formula = str(op[1]) if len(op) > 1 else "P"

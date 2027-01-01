@@ -540,3 +540,30 @@ def test_zero_regex_ueyama_compiler_invariants() -> None:
         theorem_signature="(a b : Int) : True",
     )
     assert len(parsed_sheet.cells) == 2 and parsed_sheet.cells[1].rule == "Reit"
+
+    # 8. Hole-calculus invariants: `@intro` unfolds nested Fitch bars (`depth 1 -> depth 2`),
+    #    `@add` fills matching open goal holes in-place without 3x duplication, and `_node_is_cleanly_verified`
+    #    never treats a sheet containing `empty_hole` / `error_hole` as verified.
+    from mathwars.mcts import _node_is_cleanly_verified
+    from mathwars.sheet import lean_to_sheet, reduce_sheet
+
+    s_contra = lean_to_sheet("", theorem_name="t_c", theorem_signature="{P Q : Prop} (hpq : P → Q) : ¬Q → ¬P")
+    s_c1 = reduce_sheet(s_contra, ["@intro", "goal", "hnq"])
+    s_c2 = reduce_sheet(s_c1, ["@intro", "goal", "hp"])
+    assert [c.depth for c in s_c2.cells if c.role != "domain"] == [0, 1, 2, 2]
+    assert s_c2.cells[-1].formula == "False" and s_c2.cells[-1].hole_kind == "empty_hole"
+
+    s_diff = lean_to_sheet("", theorem_name="t_d", theorem_signature="(a b : Int) : a * a - b * b = (a - b) * (a + b)")
+    s_diff_1 = reduce_sheet(
+        s_diff,
+        ["@add", "claim", "a * a - b * b = (a - b) * (a + b)", "Have", "first | omega | grind"],
+    )
+    non_dom = [c for c in s_diff_1.cells if c.role != "domain"]
+    assert len(non_dom) == 1 and non_dom[0].role == "goal" and non_dom[0].hole_kind == "filled"
+
+    assert not _node_is_cleanly_verified(
+        {
+            "verification": {"verified": True},
+            "sheet": {"cells": [{"id": "goal", "role": "goal", "hole_kind": "empty_hole"}]},
+        }
+    )

@@ -300,8 +300,10 @@ class GeminiService:
         client = self._get_client()
         prompt = (
             f"Propose up to {k} distinct next Fitch derivation steps as Level-2 homoiconic S-expressions "
-            'of the form `(@add claim "<lean_prop>" Have "<lean_tactic>")` or `(@add goal "<goal>" Exact "<tactic>")` '
-            "for Lean 4 v4.37 (Core + MathWarsLib, NO Mathlib, NO sorry).\n\n"
+            "for Lean 4 v4.37 (Core + MathWarsLib, NO Mathlib, NO sorry). Use ONLY:\n"
+            '- `(@intro "goal")` when the open goal is an implication `A → B` or negation `¬A` (opens a nested Fitch subordinate bar),\n'
+            '- `(@add {"depth": <d>, "role": "claim", "label": "<h>", "formula": "<distinct_intermediate_prop>", "rule": "Have", "tactic": "<lean_tactic>"})` for a distinct intermediate step at the active bar depth `<d>` (NEVER repeat the open goal formula as a claim), or\n'
+            '- `(@edit "goal" {"rule": "<Rule>", "tactic": "<lean_tactic>"})` to discharge the existing open goal hole in-place (NEVER emit `@add goal` and NEVER use `exact fun ... =>` lambda shortcuts instead of `@intro`).\n\n'
             f"Sequent: `{theorem_signature}`\n"
             f"Current Fitch sheet:\n```\n{homoiconic_fitch}\n```\n"
             f"Current Lean body:\n```lean\n{current_lean_body}\n```"

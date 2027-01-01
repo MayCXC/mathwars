@@ -283,6 +283,32 @@ function HostedRowEditor({
         <button
           type="button"
           className="quiet-action"
+          title="Outdent Fitch bar (Shift+Tab)"
+          disabled={curDepth <= 0}
+          onClick={() => {
+            const nextD = Math.max(0, curDepth - 1);
+            setCurDepth(nextD);
+            onIndentDelta(nextD);
+          }}
+        >
+          ⇤
+        </button>
+        <button
+          type="button"
+          className="quiet-action"
+          title="Indent into subordinate Fitch bar (Tab)"
+          disabled={curDepth >= 5}
+          onClick={() => {
+            const nextD = Math.min(5, curDepth + 1);
+            setCurDepth(nextD);
+            onIndentDelta(nextD);
+          }}
+        >
+          ⇥
+        </button>
+        <button
+          type="button"
+          className="quiet-action"
           onClick={() => onSubmit(text, curDepth)}
         >
           ↵
@@ -348,6 +374,7 @@ export interface FitchStageProps {
   cells: SheetCell[];
   diagnostics: KernelDiagnostic[];
   darkMode: boolean;
+  readOnly?: boolean;
   searchingHole: boolean;
   probedWitness: { x: number; y: number };
   editingTarget: InlineRowEditTarget | null;
@@ -375,6 +402,7 @@ export function FitchStage({
   cells,
   diagnostics,
   darkMode,
+  readOnly = false,
   searchingHole,
   probedWitness,
   editingTarget,
@@ -449,7 +477,7 @@ export function FitchStage({
         }
 
         const buildNodeDragSpec = (nodeId: string, _path: number[], _rawNode: MathJson) => {
-          if (isTracking || editingTarget) return undefined;
+          if (readOnly || isTracking || editingTarget) return undefined;
           const occ = occByNodeId.get(nodeId);
           if (!occ) return undefined;
           const moves = computeDragMovesForSubformula(curCells, occ);
@@ -487,8 +515,8 @@ export function FitchStage({
         };
 
         const buildRowOutlineDragSpec = (fullIdx: number) => {
-          if (isTracking || editingTarget) return undefined;
-          const rowCandidates = computeRowOutlineMoves(curCells, fullIdx);
+          if (readOnly || isTracking || editingTarget) return undefined;
+          const { states: rowCandidates, withoutState } = computeRowOutlineMoves(curCells, fullIdx);
           if (rowCandidates.length <= 1) return undefined;
           return () => {
             const states: FitchDragState[] = rowCandidates.map((nextCells) => ({
@@ -496,7 +524,12 @@ export function FitchStage({
               highlightIds: [],
               commitReady: true,
             }));
-            return d.closest(states).whenFar(state).withFloating();
+            const farState: FitchDragState = {
+              cells: withoutState,
+              highlightIds: [],
+              commitReady: withoutState !== curCells,
+            };
+            return d.closest(states).whenFar(farState).withFloating();
           };
         };
 
@@ -558,15 +591,22 @@ export function FitchStage({
         }[] = [];
         const rowElements: Svgx[] = [];
 
+        const gutterElements: Svgx[] = [];
+
         visEntries.forEach(({ cell, fullIdx }, visIdx) => {
-          const introAction = computeRootConnectiveAction(curCells, fullIdx, probedWitness);
+          const introAction = readOnly
+            ? null
+            : computeRootConnectiveAction(curCells, fullIdx, probedWitness);
           const isOpen = isCellOpenHole(cell);
           const isEditingThis =
-            editingTarget?.mode === "edit" && editingTarget.cellId === cell.id;
+            !readOnly && editingTarget?.mode === "edit" && editingTarget.cellId === cell.id;
           const activeDepth = isEditingThis ? editingTarget.depth : cell.depth;
-          const formulaX = BARS_START_X + activeDepth * BAR_INDENT + FORMULA_PAD_L;
+          const indentOffset = activeDepth * BAR_INDENT;
+          const localFormulaX = BARS_START_X + FORMULA_PAD_L;
+          const formulaX = indentOffset + localFormulaX;
+          const localJustX = justColX - indentOffset;
           const isLockedHeader =
-            cell.depth === 0 && (cell.role === "domain" || cell.role === "hypothesis");
+            readOnly || (cell.depth === 0 && (cell.role === "domain" || cell.role === "hypothesis"));
           const diagErr = diagByCell.get(cell.id) || cell.diagnostic || cell.scope_error;
           const isErrorHole = Boolean(diagErr) || cell.hole_kind === "error_hole";
           const isRefuted = cell.lattice === "refuted" && !isOpen;
@@ -651,33 +691,33 @@ export function FitchStage({
             });
           };
 
-          let curX = formulaX;
+          let localCurX = localFormulaX;
           const prefixEls: Svgx[] = [];
           if (!isEditingThis) {
             if (cell.role === "goal") {
               prefixEls.push(
                 <text
                   dragologyKey="turnstile"
-                  x={curX}
+                  x={localCurX}
                   y={baselineOffset}
                   fontSize={17}
                   fontFamily='"STIX Two Math", serif'
                   fill={isOpen ? pal.hole : pal.verified}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={openEdit}
-                  style={{ cursor: "pointer" }}
+                  onPointerDown={readOnly ? undefined : (e) => e.stopPropagation()}
+                  onClick={readOnly ? undefined : openEdit}
+                  style={readOnly ? undefined : { cursor: "pointer" }}
                 >
                   ⊢
                 </text>,
               );
-              curX += 18;
+              localCurX += 18;
             } else if (cell.label) {
               const sep = cell.role === "let" ? ":=" : ":";
               const lblStr = `${cell.label} ${sep}`;
               prefixEls.push(
                 <text
                   dragologyKey="lbl"
-                  x={curX}
+                  x={localCurX}
                   y={baselineOffset}
                   fontSize={15.5}
                   fontStyle="italic"
@@ -690,7 +730,7 @@ export function FitchStage({
                   {lblStr}
                 </text>,
               );
-              curX += lblStr.length * 8.2 + 10;
+              localCurX += lblStr.length * 8.2 + 10;
             }
           }
 
@@ -706,6 +746,7 @@ export function FitchStage({
 
           const handleCircleToggle = (e: React.MouseEvent) => {
             e.stopPropagation();
+            if (readOnly) return;
             if (cell.depth >= 1 && cell.role === "hypothesis") {
               const scopeIds: string[] = [cell.id];
               for (let k = visIdx + 1; k < visEntries.length; k++) {
@@ -721,43 +762,12 @@ export function FitchStage({
             }
           };
 
-            const rowColor = cell.plot_color || pal.muted;
-            const rowOutlineDrag = buildRowOutlineDragSpec(fullIdx);
+          const rowColor = cell.plot_color || pal.muted;
+          const rowOutlineDrag = buildRowOutlineDragSpec(fullIdx);
 
-          rowElements.push(
-            <g
-              id={`row-${cell.id}`}
-              transform={translate(0, rowTop)}
-              dragologyZIndex={draggedId === `row-${cell.id}` ? "/3" : undefined}
-              dragologyEmergeFrom={cell.emergeFromId}
-              dragologyOnDrag={rowOutlineDrag}
-              onDoubleClick={openEdit}
-            >
-              <rect
-                dragologyKey="err-membrane"
-                x={formulaX - 6}
-                y={2}
-                width={Math.max(120, justColX - formulaX + 60)}
-                height={rowHeight - 6}
-                rx={4}
-                fill={pal.errorWash}
-                stroke={pal.erroneous}
-                strokeWidth={1}
-                strokeDasharray="3 3"
-                opacity={isErrorHole && !isEditingThis ? 1 : 0}
-                pointerEvents="none"
-              />
-
-              <rect
-                dragologyKey="num-grip"
-                x={0}
-                y={4}
-                width={NUM_COL_W + 4}
-                height={Math.max(16, rowHeight - 8)}
-                fill="transparent"
-                style={rowOutlineDrag ? { cursor: "grab" } : undefined}
-              />
-
+          // Stationary left gutter (row numeral + Desmos visibility circle)
+          gutterElements.push(
+            <g id={`gutter-${cell.id}`} transform={translate(0, rowTop)}>
               <text
                 dragologyKey="numeral"
                 x={NUM_COL_W - 2}
@@ -770,27 +780,77 @@ export function FitchStage({
               >
                 {visIdx + 1}
               </text>
+              {!readOnly && (
+                <g
+                  dragologyKey="plot-toggle"
+                  transform={translate(TOGGLE_X, baselineOffset - 5)}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={handleCircleToggle}
+                  style={{ cursor: "pointer" }}
+                >
+                  <circle r={9} fill="transparent" />
+                  <circle
+                    r={4.8}
+                    fill={cell.plotted ? rowColor : "transparent"}
+                    stroke={rowColor}
+                    strokeWidth={1.35}
+                    opacity={cell.plotted ? 0.92 : 0.45}
+                  />
+                </g>
+              )}
+            </g>,
+          );
 
-              <g
-                dragologyKey="plot-toggle"
-                transform={translate(TOGGLE_X, baselineOffset - 5)}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={handleCircleToggle}
-                style={{ cursor: "pointer" }}
-              >
-                <circle r={9} fill="transparent" />
-                <circle
-                  r={4.8}
-                  fill={cell.plotted ? rowColor : "transparent"}
-                  stroke={rowColor}
-                  strokeWidth={1.35}
-                  opacity={cell.plotted ? 0.92 : 0.45}
-                />
-              </g>
+          // Draggable `outline.tsx` row group positioned at `(activeDepth * BAR_INDENT, rowTop)` so 2D drags track depth & vertical order!
+          rowElements.push(
+            <g
+              id={`row-${cell.id}`}
+              transform={translate(indentOffset, rowTop)}
+              dragologyZIndex={draggedId === `row-${cell.id}` ? "/3" : undefined}
+              dragologyEmergeFrom={cell.emergeFromId}
+              dragologyOnDrag={rowOutlineDrag}
+              onDoubleClick={readOnly ? undefined : openEdit}
+            >
+              <rect
+                dragologyKey="err-membrane"
+                x={localFormulaX - 6}
+                y={2}
+                width={Math.max(120, localJustX - localFormulaX + 60)}
+                height={rowHeight - 6}
+                rx={4}
+                fill={pal.errorWash}
+                stroke={pal.erroneous}
+                strokeWidth={1}
+                strokeDasharray="3 3"
+                opacity={isErrorHole && !isEditingThis ? 1 : 0}
+                pointerEvents="none"
+              />
 
-              {isEditingThis ? (
+              {rowOutlineDrag && !isEditingThis && (
+                <g dragologyKey="outline-grip" style={{ cursor: "grab" }}>
+                  <rect
+                    x={BARS_START_X + 1}
+                    y={3}
+                    width={FORMULA_PAD_L + 4}
+                    height={Math.max(18, rowHeight - 6)}
+                    fill="transparent"
+                  />
+                  <text
+                    x={BARS_START_X + 3.5}
+                    y={baselineOffset - 1}
+                    fontSize={12}
+                    fill={pal.faint}
+                    opacity={0.6}
+                    pointerEvents="none"
+                  >
+                    ⋮
+                  </text>
+                </g>
+              )}
+
+              {isEditingThis && editingTarget ? (
                 <foreignObject
-                  x={formulaX - 4}
+                  x={localFormulaX - 4}
                   y={2}
                   width={Math.max(240, stageWidth - formulaX - 8)}
                   height={60}
@@ -817,19 +877,19 @@ export function FitchStage({
               ) : (
                 <g dragologyKey="row-body">
                   {prefixEls}
-                  {box.draw(curX, baselineOffset)}
+                  {box.draw(localCurX, baselineOffset)}
 
                   <g
                     dragologyKey="just-col"
-                    transform={translate(justColX, baselineOffset)}
-                    onPointerDown={(e) => e.stopPropagation()}
+                    transform={translate(localJustX, baselineOffset)}
+                    onPointerDown={readOnly ? undefined : (e) => e.stopPropagation()}
                     onClick={isLockedHeader ? undefined : openEdit}
                     style={{ cursor: isLockedHeader ? "default" : "pointer" }}
                   >
                     <text
                       x={0}
                       y={0}
-                      fontSize={isOpen ? 14.5 : 14.5}
+                      fontSize={14.5}
                       fontFamily='"STIX Two Text", serif'
                       fill={
                         isErrorHole || isRefuted
@@ -854,7 +914,7 @@ export function FitchStage({
             baselineY: rowTop + baselineOffset,
             bottomY: rowBottom,
             formulaX,
-            formulaRightX: curX + box.w,
+            formulaRightX: indentOffset + localCurX + box.w,
           });
           cursorY = rowBottom;
         });
@@ -947,6 +1007,7 @@ export function FitchStage({
           <g>
             {headerElements}
             {barElements}
+            {gutterElements}
             {rowElements}
           </g>
         );
@@ -954,6 +1015,7 @@ export function FitchStage({
     [
       cells,
       pal,
+      readOnly,
       justColX,
       stageWidth,
       diagByCell,

@@ -8,7 +8,7 @@ import {
 } from "dragology";
 import React, { useMemo, useState } from "react";
 import { evalMathJsonReal, evalRelationMargin, unwrapMathJson } from "./mathEngine";
-import type { DomainSpec, MathJson, PlotSeriesSpec, SheetData } from "./types";
+import type { DomainSpec, MathJson, PlotSeriesSpec, SheetCell, SheetData } from "./types";
 
 export interface WitnessPointState {
   x: number;
@@ -33,12 +33,34 @@ function hexWithAlpha(hex: string, alpha: number): string {
 }
 
 /**
- * Desmos-style adaptive 2D quadtree subdivision over `(x, y)` intersecting toggled
- * hypothesis rows `hyps` and evaluating toggled target claim/goal rows `claims`.
+ * Evaluate sequential `let` bindings from `cells` into `baseEnv` so user-defined auxiliary
+ * expressions (`s := (a - b)^2`) compose into downstream rows & plots like Desmos.
+ */
+function extendEnvWithLets(
+  baseEnv: Record<string, number | boolean>,
+  letCells: SheetCell[],
+): Record<string, number | boolean> {
+  if (letCells.length === 0) return baseEnv;
+  const env: Record<string, number | boolean> = { ...baseEnv };
+  for (const lc of letCells) {
+    if (!lc.label || lc.math_json === "Nothing") continue;
+    const v = evalMathJsonReal(lc.math_json, env);
+    if (v !== null) {
+      env[lc.label] = v;
+    }
+  }
+  return env;
+}
+
+/**
+ * Desmos-style adaptive 2D quadtree subdivision over `(varX, varY)` under shared environment `fixedEnv`
+ * (including any 3rd+ slider parameters, Boolean flags, and `let` definitions).
  */
 function buildDomainQuadtree(
   hyps: MathJson[],
   claims: MathJson[],
+  letCells: SheetCell[],
+  fixedEnv: Record<string, number | boolean>,
   varX: string,
   varY: string,
   loX: number,
@@ -49,7 +71,7 @@ function buildDomainQuadtree(
 ): QuadRect[] {
   const out: QuadRect[] = [];
   const evalAt = (xv: number, yv: number): "holds" | "violated" | "outside_hyp" | null => {
-    const env = { [varX]: xv, [varY]: yv };
+    const env = extendEnvWithLets({ ...fixedEnv, [varX]: xv, [varY]: yv }, letCells);
     for (const h of hyps) {
       const hm = evalRelationMargin(h, env);
       if (hm && !hm.holds) return "outside_hyp";
@@ -107,7 +129,7 @@ function sampleAdaptive1D(
   let current: [number, number][] = [];
 
   const pushPt = (x: number, y: number | null) => {
-    if (y === null || !Number.isFinite(y) || Math.abs(y) > 1e5) {
+    if (y === null || !Number.isFinite(y) || Math.abs(y) > 1e6) {
       if (current.length >= 2) segments.push(current);
       current = [];
       return;
@@ -115,7 +137,7 @@ function sampleAdaptive1D(
     current.push([x, y]);
   };
 
-  const coarseN = 24;
+  const coarseN = 28;
   const dx = (hiX - loX) / coarseN;
 
   const refine = (x0: number, y0: number, x1: number, y1: number, depth: number) => {
@@ -160,15 +182,49 @@ function sampleAdaptive1D(
 function unwrapQuantifiedBody(n: MathJson): MathJson {
   const nu = unwrapMathJson(n);
   if (Array.isArray(nu) && unwrapMathJson(nu[0]) === "Not" && nu.length === 2) {
-    const inner = unwrapMathJson(nu[1]);
-    if (Array.isArray(inner) && unwrapMathJson(inner[0]) === "ForAll" && inner.length === 3) {
-      return unwrapQuantifiedBody(inner[2]);
-    }
+    return unwrapQuantifiedBody(nu[1]);
   }
-  if (Array.isArray(nu) && unwrapMathJson(nu[0]) === "ForAll" && nu.length === 3) {
+  if (
+    Array.isArray(nu) &&
+    (unwrapMathJson(nu[0]) === "ForAll" || unwrapMathJson(nu[0]) === "Exists") &&
+    nu.length === 3
+  ) {
     return unwrapQuantifiedBody(nu[2]);
   }
   return nu;
+}
+
+function extractQuantifiedDomains(n: MathJson): DomainSpec[] {
+  const nu = unwrapMathJson(n);
+  if (!Array.isArray(nu)) return [];
+  const h = String(unwrapMathJson(nu[0]));
+  if (h === "Not" && nu.length === 2) return extractQuantifiedDomains(nu[1]);
+  if ((h === "ForAll" || h === "Exists") && nu.length === 3) {
+    const b = unwrapMathJson(nu[1]);
+    const out: DomainSpec[] = [];
+    const addEl = (el: MathJson) => {
+      const eu = unwrapMathJson(el);
+      if (Array.isArray(eu) && unwrapMathJson(eu[0]) === "Element" && eu.length === 3) {
+        const v = String(unwrapMathJson(eu[1]));
+        const sort = String(unwrapMathJson(eu[2]));
+        const isNat = sort === "NaturalNumbers";
+        out.push({
+          var: v,
+          sort,
+          lo: isNat ? 0 : -6,
+          hi: isNat ? 12 : 6,
+          num_items: 13,
+        });
+      }
+    };
+    if (Array.isArray(b) && unwrapMathJson(b[0]) === "Tuple") {
+      b.slice(1).forEach(addEl);
+    } else {
+      addEl(b);
+    }
+    return [...out, ...extractQuantifiedDomains(nu[2])];
+  }
+  return [];
 }
 
 export interface DomainFigureProps {
@@ -190,8 +246,16 @@ export function DomainFigure({
   darkMode,
 }: DomainFigureProps) {
   const [selectedWorldIdx, setSelectedWorldIdx] = useState<number>(0);
+  const [zoomScale, setZoomScale] = useState<number>(1);
+  const [axisIdxPair, setAxisIdxPair] = useState<[number, number]>([0, 1]);
+  const [extraParams, setExtraParams] = useState<Record<string, number>>({});
+
   const rawDomains: DomainSpec[] = sheet.plot_specs.domains;
   const activeSeries: PlotSeriesSpec[] = sheet.plot_specs.series;
+  const letCells = useMemo(
+    () => sheet.cells.filter((c) => c.role === "let" && c.label),
+    [sheet.cells],
+  );
 
   const ink = darkMode ? "#dddddd" : "#111111";
   const faint = darkMode ? "#6c6a63" : "#8a8880";
@@ -208,69 +272,116 @@ export function DomainFigure({
     return quantCell ? quantCell.math_json : sheet.goal_math_json;
   }, [activeSeries, sheet]);
 
-  const numericDomains: DomainSpec[] = useMemo(() => {
-    const num = rawDomains.filter((d) => d.sort !== "Booleans");
-    if (num.length > 0) return num;
-    const u = unwrapMathJson(fallbackTargetMj);
-    const extractForAll = (n: MathJson): DomainSpec[] => {
-      const nu = unwrapMathJson(n);
-      if (!Array.isArray(nu)) return [];
-      const h = String(unwrapMathJson(nu[0]));
-      if (h === "Not" && nu.length === 2) return extractForAll(nu[1]);
-      if (h === "ForAll" && nu.length === 3) {
-        const b = unwrapMathJson(nu[1]);
-        const out: DomainSpec[] = [];
-        const addEl = (el: MathJson) => {
-          const eu = unwrapMathJson(el);
-          if (Array.isArray(eu) && unwrapMathJson(eu[0]) === "Element" && eu.length === 3) {
-            const v = String(unwrapMathJson(eu[1]));
-            const sort = String(unwrapMathJson(eu[2]));
-            if (sort === "Booleans") return;
-            const isNat = sort === "NaturalNumbers";
-            out.push({
-              var: v,
-              sort,
-              lo: isNat ? 0 : -4,
-              hi: isNat ? (v === "n" ? 44 : 8) : 4,
-              num_items: 9,
-            });
-          }
-        };
-        if (Array.isArray(b) && unwrapMathJson(b[0]) === "Tuple") {
-          b.slice(1).forEach(addEl);
-        } else {
-          addEl(b);
-        }
-        return out;
+  // Unified scope variable table: flagged domains U quantified binders across active rows
+  const allDomains: DomainSpec[] = useMemo(() => {
+    const byVar = new Map<string, DomainSpec>();
+    for (const d of rawDomains) byVar.set(d.var, d);
+    for (const qd of extractQuantifiedDomains(fallbackTargetMj)) {
+      if (!byVar.has(qd.var)) byVar.set(qd.var, qd);
+    }
+    for (const s of activeSeries) {
+      for (const qd of extractQuantifiedDomains(s.math_json)) {
+        if (!byVar.has(qd.var)) byVar.set(qd.var, qd);
       }
-      return [];
-    };
-    return extractForAll(u);
-  }, [rawDomains, fallbackTargetMj]);
+    }
+    return Array.from(byVar.values());
+  }, [rawDomains, fallbackTargetMj, activeSeries]);
 
-  const boolDomains: DomainSpec[] = useMemo(
-    () => rawDomains.filter((d) => d.sort === "Booleans"),
-    [rawDomains],
+  const numericDomains = useMemo(
+    () => allDomains.filter((d) => d.sort !== "Booleans"),
+    [allDomains],
+  );
+  const boolDomains = useMemo(
+    () => allDomains.filter((d) => d.sort === "Booleans"),
+    [allDomains],
   );
 
-  // --- CASE A: 2D Numeric Domain Plane `(varX, varY)` with Per-Row Quadtree Probe & `d.vary` Witness ---
+  // Auto-expand initial range if any detected counterexample/witness lies outside default `[lo, hi]`
+  const witnessBoundHint = useMemo(() => {
+    let maxAbs = 0;
+    for (const c of sheet.cells) {
+      for (const rec of [c.counterexample, c.witness]) {
+        if (!rec) continue;
+        for (const valStr of Object.values(rec)) {
+          const num = Number(valStr);
+          if (Number.isFinite(num)) maxAbs = Math.max(maxAbs, Math.abs(num) + 4);
+        }
+      }
+    }
+    return maxAbs;
+  }, [sheet.cells]);
+
+  const zoomControls = (
+    <span style={{ display: "inline-flex", gap: "0.35rem", marginLeft: "auto" }}>
+      <button
+        type="button"
+        className="quiet-action"
+        title="Zoom in domain"
+        onClick={() => setZoomScale((z) => Math.max(0.25, z * 0.5))}
+      >
+        +
+      </button>
+      <button
+        type="button"
+        className="quiet-action"
+        title="Zoom out domain"
+        onClick={() => setZoomScale((z) => Math.min(16, z * 2))}
+      >
+        −
+      </button>
+      {zoomScale !== 1 && (
+        <button
+          type="button"
+          className="quiet-action"
+          title="Reset domain range"
+          onClick={() => setZoomScale(1)}
+        >
+          1×
+        </button>
+      )}
+    </span>
+  );
+
+  // --- Composable Multi-Variable Numeric Slice (>= 2 numeric variables: 2D viewport + sliders for remaining vars) ---
   if (numericDomains.length >= 2) {
-    const domX = numericDomains[0];
-    const domY = numericDomains[1];
-    const loX = domX.lo;
-    const hiX = domX.hi;
-    const loY = domY.lo;
-    const hiY = domY.hi;
+    const ix = axisIdxPair[0] < numericDomains.length ? axisIdxPair[0] : 0;
+    const iyRaw = axisIdxPair[1] < numericDomains.length ? axisIdxPair[1] : 1;
+    const iy = iyRaw === ix ? (ix + 1) % numericDomains.length : iyRaw;
+    const domX = numericDomains[ix];
+    const domY = numericDomains[iy];
+    const sliderDomains = numericDomains.filter((_, idx) => idx !== ix && idx !== iy);
+
+    const scaleBounds = (dom: DomainSpec): [number, number] => {
+      const baseSpan = Math.max(Math.abs(dom.hi - dom.lo), witnessBoundHint);
+      if (dom.sort === "NaturalNumbers") {
+        return [0, Math.max(2, Math.round(baseSpan * zoomScale))];
+      }
+      const half = Math.max(1, Number(((baseSpan * 0.5) * zoomScale).toFixed(2)));
+      return [-half, half];
+    };
+
+    const [loX, hiX] = scaleBounds(domX);
+    const [loY, hiY] = scaleBounds(domY);
     const innerW = FIG_W - 2 * PAD;
     const innerH = FIG_H - 2 * PAD;
 
     const toPxX = (vx: number) => PAD + ((vx - loX) / (hiX - loX)) * innerW;
     const toPxY = (vy: number) => PAD + innerH - ((vy - loY) / (hiY - loY)) * innerH;
 
-    const toggledHyps = activeSeries.filter((s) => s.role === "hypothesis").map((s) => s.math_json);
+    const fixedEnv: Record<string, number | boolean> = {};
+    for (const sd of sliderDomains) {
+      fixedEnv[sd.var] = extraParams[sd.var] ?? (sd.sort === "NaturalNumbers" ? 1 : 0);
+    }
+    for (const bd of boolDomains) {
+      fixedEnv[bd.var] = true;
+    }
+
+    const toggledHyps = activeSeries
+      .filter((s) => s.role === "hypothesis")
+      .map((s) => unwrapQuantifiedBody(s.math_json));
     const toggledClaims = activeSeries
-      .filter((s) => s.role !== "hypothesis")
-      .map((s) => s.math_json);
+      .filter((s) => s.role !== "hypothesis" && s.role !== "let")
+      .map((s) => unwrapQuantifiedBody(s.math_json));
     const primaryColor =
       activeSeries.find((s) => s.role !== "hypothesis")?.color ??
       activeSeries[0]?.color ??
@@ -279,7 +390,9 @@ export function DomainFigure({
 
     const quads = buildDomainQuadtree(
       toggledHyps,
-      toggledClaims.length > 0 ? toggledClaims : [fallbackTargetMj],
+      toggledClaims.length > 0 ? toggledClaims : [unwrapQuantifiedBody(fallbackTargetMj)],
+      letCells,
+      fixedEnv,
       domX.var,
       domY.var,
       loX,
@@ -303,11 +416,13 @@ export function DomainFigure({
         ? Math.round(clampedState.y)
         : Number(clampedState.y.toFixed(2));
 
-    const targetProbeMj = toggledClaims[toggledClaims.length - 1] ?? fallbackTargetMj;
-    const evalReadout = evalRelationMargin(targetProbeMj, {
-      [domX.var]: snapX,
-      [domY.var]: snapY,
-    });
+    const probeEnv = extendEnvWithLets(
+      { ...fixedEnv, [domX.var]: snapX, [domY.var]: snapY },
+      letCells,
+    );
+    const targetProbeMj =
+      toggledClaims[toggledClaims.length - 1] ?? unwrapQuantifiedBody(fallbackTargetMj);
+    const evalReadout = evalRelationMargin(targetProbeMj, probeEnv);
 
     const planeDraggable: Draggable<WitnessPointState> = ({ state, d }) => {
       const wx = toPxX(state.x);
@@ -405,9 +520,30 @@ export function DomainFigure({
 
     return (
       <div className="margin-section domain-stage-wrap">
-        <div className="margin-label">
-          Domain ({domX.var}, {domY.var}) ∈ [{loX}, {hiX}] × [{loY}, {hiY}]
+        <div
+          className="margin-label"
+          style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}
+        >
+          <span>
+            Domain ({domX.var}, {domY.var}) ∈ [{loX}, {hiX}] × [{loY}, {hiY}]
+          </span>
+          {zoomControls}
         </div>
+        {numericDomains.length > 2 && (
+          <div style={{ display: "flex", gap: "0.4rem", marginBottom: "0.35rem", flexWrap: "wrap" }}>
+            {numericDomains.map((nd, idx) => (
+              <button
+                key={nd.var}
+                type="button"
+                className="quiet-action"
+                style={{ fontWeight: idx === ix || idx === iy ? 600 : 400 }}
+                onClick={() => setAxisIdxPair(([prevX]) => [prevX, idx])}
+              >
+                axis {nd.var}
+              </button>
+            ))}
+          </div>
+        )}
         <DraggableRenderer
           draggable={planeDraggable}
           state={clampedState}
@@ -416,8 +552,40 @@ export function DomainFigure({
           width={FIG_W}
           height={FIG_H}
         />
+        {sliderDomains.map((sd) => {
+          const [sLo, sHi] = scaleBounds(sd);
+          const curVal = Number(fixedEnv[sd.var] ?? 0);
+          return (
+            <div
+              key={sd.var}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "0.45rem",
+                fontSize: "0.84rem",
+                marginTop: "0.25rem",
+              }}
+            >
+              <span style={{ fontFamily: "var(--font-math)", minWidth: "3.2rem" }}>
+                {sd.var} = {curVal}
+              </span>
+              <input
+                type="range"
+                min={sLo}
+                max={sHi}
+                step={sd.sort === "Integers" || sd.sort === "NaturalNumbers" ? 1 : 0.25}
+                value={curVal}
+                onChange={(e) =>
+                  setExtraParams((p) => ({ ...p, [sd.var]: Number(e.target.value) }))
+                }
+                style={{ flex: 1 }}
+              />
+            </div>
+          );
+        })}
         <div className="witness-readout">
-          ({domX.var} = {snapX}, {domY.var} = {snapY})
+          ({domX.var} = {snapX}, {domY.var} = {snapY}
+          {sliderDomains.map((sd) => `, ${sd.var} = ${fixedEnv[sd.var]}`).join("")})
           {evalReadout && (
             <span>
               {" "}
@@ -431,11 +599,18 @@ export function DomainFigure({
     );
   }
 
-  // --- CASE B: 1D Numeric Adaptive Curves for All Toggled Fitch Rows + `d.vary` Witness ---
+  // --- Composable 1D Adaptive Curve Slice (all toggled rows + `let` bindings + dynamic zoom) ---
   if (numericDomains.length === 1) {
     const dom = numericDomains[0];
-    const loX = dom.lo;
-    const hiX = Math.max(dom.lo + 2, dom.hi);
+    const baseSpan = Math.max(Math.abs(dom.hi - dom.lo), witnessBoundHint, 8);
+    const loX =
+      dom.sort === "NaturalNumbers"
+        ? 0
+        : -Math.max(1, Number(((baseSpan * 0.5) * zoomScale).toFixed(2)));
+    const hiX =
+      dom.sort === "NaturalNumbers"
+        ? Math.max(2, Math.round(baseSpan * zoomScale))
+        : Math.max(1, Number(((baseSpan * 0.5) * zoomScale).toFixed(2)));
     const innerW = FIG_W - 2 * PAD;
     const innerH = FIG_H - 2 * PAD;
 
@@ -464,6 +639,7 @@ export function DomainFigure({
 
     seriesToPlot.forEach((s) => {
       const bodyU = unwrapQuantifiedBody(s.math_json);
+      const makeEnv = (xv: number) => extendEnvWithLets({ [dom.var]: xv, x: xv }, letCells);
       if (
         Array.isArray(bodyU) &&
         ["Equal", "LessEqual", "GreaterEqual", "Less", "Greater", "Divides"].includes(
@@ -472,11 +648,11 @@ export function DomainFigure({
         bodyU.length === 3
       ) {
         const fnL = (xv: number) => {
-          const v = evalMathJsonReal(bodyU[1], { [dom.var]: xv, x: xv });
+          const v = evalMathJsonReal(bodyU[1], makeEnv(xv));
           return typeof v === "number" ? v : null;
         };
         const fnR = (xv: number) => {
-          const v = evalMathJsonReal(bodyU[2], { [dom.var]: xv, x: xv });
+          const v = evalMathJsonReal(bodyU[2], makeEnv(xv));
           return typeof v === "number" ? v : null;
         };
         curveBundles.push({
@@ -495,7 +671,7 @@ export function DomainFigure({
         });
       } else {
         const fn = (xv: number) => {
-          const v = evalMathJsonReal(bodyU, { [dom.var]: xv, x: xv });
+          const v = evalMathJsonReal(bodyU, makeEnv(xv));
           return typeof v === "number" ? v : null;
         };
         curveBundles.push({
@@ -604,8 +780,14 @@ export function DomainFigure({
 
     return (
       <div className="margin-section domain-stage-wrap">
-        <div className="margin-label">
-          Domain {dom.var} ∈ [{loX}, {hiX}]
+        <div
+          className="margin-label"
+          style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}
+        >
+          <span>
+            Domain {dom.var} ∈ [{loX}, {hiX}]
+          </span>
+          {zoomControls}
         </div>
         <DraggableRenderer
           draggable={curveDraggable}
@@ -623,9 +805,9 @@ export function DomainFigure({
     );
   }
 
-  // --- CASE C: Boolean Propositional Truth-World Grid (`{0, 1}^k` over `[P, Q, R : Prop]`) ---
+  // --- Boolean Propositional Fiber `{0, 1}^k` Over All Toggled In-Scope Rows & `let` Definitions ---
   if (boolDomains.length > 0) {
-    const vars = boolDomains.slice(0, 3).map((d) => d.var);
+    const vars = boolDomains.slice(0, 4).map((d) => d.var);
     const numWorlds = 1 << vars.length;
     const toggledHyps = activeSeries.filter((s) => s.role === "hypothesis");
     const toggledClaims = activeSeries.filter((s) => s.role !== "hypothesis");
@@ -633,16 +815,17 @@ export function DomainFigure({
       toggledClaims[0]?.color ?? toggledHyps[0]?.color ?? (darkMode ? "#6ee7b7" : "#1b5e43");
 
     const worlds = Array.from({ length: numWorlds }, (_, mask) => {
-      const env: Record<string, boolean> = {};
+      const baseEnv: Record<string, boolean | number> = {};
       vars.forEach((v, bit) => {
-        env[v] = Boolean((mask >> (vars.length - 1 - bit)) & 1);
+        baseEnv[v] = Boolean((mask >> (vars.length - 1 - bit)) & 1);
       });
+      const env = extendEnvWithLets(baseEnv, letCells);
       const gammaHolds = toggledHyps.every((h) => evalMathJsonReal(h.math_json, env) !== false);
       const claimsHold = toggledClaims.every((c) => evalMathJsonReal(c.math_json, env) !== false);
       return { mask, env, gammaHolds, claimsHold };
     });
 
-    const cols = vars.length === 1 ? 2 : vars.length === 2 ? 2 : 4;
+    const cols = vars.length <= 2 ? 2 : 4;
     const activeWorld = worlds[selectedWorldIdx % worlds.length] ?? worlds[0];
 
     return (

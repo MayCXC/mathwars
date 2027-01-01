@@ -368,7 +368,7 @@ export function evalMathJsonReal(
 /** Return relational evaluation `{ holds, lhs, rhs, op }` for 2D quadtree shading & witness readouts. */
 export function evalRelationMargin(
   node: MathJson,
-  env: Record<string, number>,
+  env: Record<string, number | boolean>,
 ): { holds: boolean; lhs: number; rhs: number; op: string } | null {
   const u = unwrapMathJson(node);
   if (!Array.isArray(u)) return null;
@@ -1694,37 +1694,65 @@ export function computeDragMovesForSubformula(
 }
 
 /**
- * Multi-layer Fitch row reorder & scope indentation candidates (`Dragology` `src/demos/outline.tsx`
- * generalizing Desmos folder row dragging to nested Fitch bars).
+ * Multi-layer Fitch row & subordinate-bar 2D outline moves (`Dragology` `src/demos/outline.tsx`:
+ * `removeById` subtree extraction + `insertAtAllPositions` across all valid `(pos, depth)` coordinates).
  */
-export function computeRowOutlineMoves(cells: SheetCell[], fullIdx: number): SheetCell[][] {
+export function computeRowOutlineMoves(
+  cells: SheetCell[],
+  fullIdx: number,
+): { states: SheetCell[][]; withoutState: SheetCell[] } {
   const moved = cells[fullIdx];
   if (!moved || (moved.depth === 0 && (moved.role === "domain" || moved.role === "hypothesis"))) {
-    return [];
+    return { states: [], withoutState: cells };
   }
   const firstMutable = cells.findIndex(
     (c) => !(c.depth === 0 && (c.role === "domain" || c.role === "hypothesis")),
   );
-  if (firstMutable < 0) return [];
+  if (firstMutable < 0) return { states: [], withoutState: cells };
 
-  const without = [...cells.slice(0, fullIdx), ...cells.slice(fullIdx + 1)];
-  const candidates: SheetCell[][] = [];
+  // `outline.tsx` `removeById`: dragging a subordinate bar's leading hypothesis moves its entire subordinate block!
+  let blockEnd = fullIdx + 1;
+  if (moved.depth >= 1 && moved.role === "hypothesis") {
+    let sawBody = false;
+    while (blockEnd < cells.length) {
+      const nxt = cells[blockEnd];
+      if (nxt.depth < moved.depth) break;
+      if (nxt.depth === moved.depth && nxt.role === "hypothesis" && sawBody) break;
+      if (nxt.role !== "hypothesis" && nxt.role !== "domain") sawBody = true;
+      blockEnd++;
+    }
+  }
+  const block = cells.slice(fullIdx, blockEnd);
+  const baseDepth = moved.depth;
+  const without = [...cells.slice(0, fullIdx), ...cells.slice(blockEnd)];
+  const canDelete = moved.role !== "goal" && block.every((c) => c.role !== "goal");
+  const withoutState = canDelete && without.length > 0 ? without : cells;
+
+  const states: SheetCell[][] = [];
   const seenKeys = new Set<string>();
 
   for (let pos = firstMutable; pos <= without.length; pos++) {
-    const prevDepth = pos > 0 ? without[pos - 1].depth : 0;
-    const nextDepth = pos < without.length ? without[pos].depth : 0;
-    const maxD = Math.min(5, Math.max(prevDepth, nextDepth) + (moved.role === "hypothesis" ? 1 : 0));
+    const prevCell = pos > 0 ? without[pos - 1] : null;
+    const prevDepth = prevCell && prevCell.role !== "domain" ? prevCell.depth : 0;
+    const nextCell = pos < without.length ? without[pos] : null;
+    const nextDepth = nextCell && nextCell.role !== "domain" ? nextCell.depth : 0;
+    // Allow indenting up to `prevDepth + 1` (opening/entering a subordinate bar) or matching `nextDepth`,
+    // and outdenting all the way to `0` (`1` for a subordinate hypothesis header).
     const minD = moved.role === "hypothesis" ? 1 : 0;
+    const maxD = Math.min(5, Math.max(prevDepth + 1, nextDepth));
     for (let d = minD; d <= maxD; d++) {
       const key = `${pos}:${d}`;
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
-      const placed: SheetCell = { ...moved, depth: d };
-      candidates.push([...without.slice(0, pos), placed, ...without.slice(pos)]);
+      const delta = d - baseDepth;
+      const shiftedBlock = block.map((c) => ({
+        ...c,
+        depth: Math.max(c.role === "hypothesis" ? 1 : 0, Math.min(5, c.depth + delta)),
+      }));
+      states.push([...without.slice(0, pos), ...shiftedBlock, ...without.slice(pos)]);
     }
   }
-  return candidates.slice(0, 24);
+  return { states, withoutState };
 }
 
 export function computeRuleApplications(

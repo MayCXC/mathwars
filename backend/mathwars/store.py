@@ -267,53 +267,16 @@ class MathWarsStore:
 
     def ensure_root_proof_node(self, sequent: dict[str, Any]) -> dict[str, Any]:
         starter_lean = str(sequent.get("starter_lean") or "")
-        root_op = ["@init", starter_lean.strip()]
+        root_op = ["@init", str(sequent.get("challenge_sha256") or ""), starter_lean.strip()]
         root_id = compute_state_id(sequent["id"], None, root_op)
-        expected_sheet_dict = sequent.get("starter_sheet")
-        if not isinstance(expected_sheet_dict, dict) or not expected_sheet_dict.get("cells"):
-            expected_sheet_dict = lean_to_sheet(
-                starter_lean,
-                theorem_name=sequent["theorem_name"],
-                theorem_signature=sequent["theorem_signature"],
-            ).to_dict()
         existing = self.get_proof_node(root_id)
         if existing is not None:
-            ex_cells = (existing.get("sheet") or {}).get("cells") or []
-            exp_cells = expected_sheet_dict.get("cells") or []
-            if [(c.get("id"), c.get("formula")) for c in ex_cells] == [
-                (c.get("id"), c.get("formula")) for c in exp_cells
-            ]:
-                return existing
-            # Root starter sheet structure changed (e.g. parser/seed update): refresh root sheet while keeping DAG children & MCTS stats
-            from .sheet import Sheet
-
-            refreshed_sheet = Sheet.from_dict(expected_sheet_dict)
-            compiled = sheet_to_lean(refreshed_sheet)
-            if self.backend == "firestore":
-                self._fs_col("proof_nodes").document(root_id).update(
-                    {"sheet": refreshed_sheet.to_dict(), "lean_body": compiled.tactic_body}
-                )
-                return self.get_proof_node(root_id) or existing
-            with self._lock:
-                assert self._conn is not None
-                updated_payload = {
-                    k: v
-                    for k, v in {
-                        **existing,
-                        "sheet": refreshed_sheet.to_dict(),
-                        "lean_body": compiled.tactic_body,
-                    }.items()
-                    if k not in ("visits", "value_sum", "children_ids", "created_at")
-                }
-                self._conn.execute(
-                    "UPDATE proof_nodes SET payload_json = ? WHERE state_id = ?",
-                    (json.dumps(updated_payload), root_id),
-                )
-                self._conn.commit()
-            return self.get_proof_node(root_id) or existing
-        from .sheet import Sheet
-
-        sheet = Sheet.from_dict(expected_sheet_dict)
+            return existing
+        sheet = lean_to_sheet(
+            starter_lean,
+            theorem_name=sequent["theorem_name"],
+            theorem_signature=sequent["theorem_signature"],
+        )
         compiled = sheet_to_lean(sheet)
         node = {
             "state_id": root_id,

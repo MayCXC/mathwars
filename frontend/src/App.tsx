@@ -497,6 +497,10 @@ export function App() {
         setDagNodes(res.nodes);
         if (res.winning_state_id) {
           setActiveStateId(res.winning_state_id);
+          await loadSolutionsIfUnlocked(activeSequent.id, solutionAxis);
+          listSequents()
+            .then((fresh) => setSequents(fresh))
+            .catch(() => {});
         } else if (res.explored_state_ids.length > 0) {
           setActiveStateId(res.explored_state_ids[0]);
         }
@@ -1141,9 +1145,34 @@ export function App() {
                         </button>
                       </span>
                     </div>
-                    <pre className="solution-pre">
-                      {sol.sheet?.fitch_text || sol.lean_body}
-                    </pre>
+                    {sol.sheet?.cells && sol.sheet.cells.length > 0 ? (
+                      <div style={{ margin: "0.45rem 0 0.2rem" }}>
+                        <FitchStage
+                          cells={sol.sheet.cells}
+                          diagnostics={[]}
+                          darkMode={darkMode}
+                          readOnly
+                          searchingHole={false}
+                          probedWitness={witness}
+                          editingTarget={null}
+                          onStartEditRow={() => {}}
+                          onCommitEditRow={() => {}}
+                          onTogglePlot={() => {}}
+                          onCommitCells={() => {}}
+                          onSearchHole={() => {}}
+                        />
+                        <details style={{ marginTop: "0.2rem", fontSize: "0.84rem", color: "var(--ink-muted)" }}>
+                          <summary style={{ cursor: "pointer" }}>Lean 4 source</summary>
+                          <pre className="solution-pre" style={{ marginTop: "0.3rem" }}>
+                            {sol.lean_body}
+                          </pre>
+                        </details>
+                      </div>
+                    ) : (
+                      <pre className="solution-pre">
+                        {sol.sheet?.fitch_text || sol.lean_body}
+                      </pre>
+                    )}
                     {sol.commentary && (
                       <p style={{ margin: "0.3rem 0 0", fontSize: "0.9rem", fontStyle: "italic" }}>
                         {sol.commentary}
