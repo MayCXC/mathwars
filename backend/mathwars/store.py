@@ -155,10 +155,17 @@ class MathWarsStore:
         self._conn.commit()
 
     def _ensure_curated_sequents(self) -> None:
-        existing = {s["id"] for s in self.list_sequents()}
+        existing_by_id = {s["id"]: s for s in self.list_sequents()}
         for spec in CURATED_SEQUENTS:
-            if spec.id not in existing:
-                self.save_sequent(spec.to_detail(solved=False))
+            fresh = spec.to_detail(solved=False)
+            cur = existing_by_id.get(spec.id)
+            if (
+                cur is None
+                or cur.get("starter_lean") != fresh.get("starter_lean")
+                or cur.get("theorem_signature") != fresh.get("theorem_signature")
+                or "lattice_summary" not in (cur.get("starter_sheet") or {})
+            ):
+                self.save_sequent(fresh)
 
     # --- Sequents ---
 
@@ -214,12 +221,12 @@ class MathWarsStore:
     # --- Content-Addressed Proof-DAG Join-Semilattice CRDT ---
 
     def ensure_root_proof_node(self, sequent: dict[str, Any]) -> dict[str, Any]:
-        root_op = ["@init"]
+        starter_lean = str(sequent.get("starter_lean") or "")
+        root_op = ["@init", starter_lean.strip()]
         root_id = compute_state_id(sequent["id"], None, root_op)
         existing = self.get_proof_node(root_id)
         if existing is not None:
             return existing
-        starter_lean = str(sequent.get("starter_lean") or "")
         sheet = lean_to_sheet(
             starter_lean,
             theorem_name=sequent["theorem_name"],
